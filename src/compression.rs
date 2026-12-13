@@ -296,6 +296,8 @@ pub(crate) struct CompressionConfig {
     incoming: HalfConfig,
     /// Shared state for directions without context takeover.
     pool: Option<DeflatePool>,
+    /// Output up to this size is split off and its buffer reused.
+    retained_output: usize,
 }
 
 impl CompressionConfig {
@@ -347,6 +349,7 @@ impl CompressionConfig {
             outgoing,
             incoming,
             pool: None,
+            retained_output: OUTPUT_CAPACITY,
         }))
     }
 
@@ -355,9 +358,18 @@ impl CompressionConfig {
         Self { pool, ..self }
     }
 
+    /// Keeps output buffers for reuse up to `limit` bytes; `None` keeps the default.
+    pub(crate) fn with_retained_output(self, limit: Option<usize>) -> Self {
+        Self {
+            retained_output: limit.map_or(OUTPUT_CAPACITY, |limit| limit.max(OUTPUT_CAPACITY)),
+            ..self
+        }
+    }
+
     /// Builds the compressor for the direction this side writes.
     pub(crate) fn compressor(&self) -> Compressor {
         let mut compressor = Compressor::new(self.level, self.outgoing);
+        compressor.retained_output = self.retained_output;
         if self.outgoing.no_context_takeover {
             compressor.pool = self.pool.clone();
         }
@@ -367,6 +379,7 @@ impl CompressionConfig {
     /// Builds the decompressor for the direction this side reads.
     pub(crate) fn decompressor(&self) -> Decompressor {
         let mut decompressor = Decompressor::new(self.incoming);
+        decompressor.retained_output = self.retained_output;
         if self.incoming.no_context_takeover {
             decompressor.pool = self.pool.clone();
         }
@@ -387,6 +400,7 @@ pub struct Compressor {
     level: CompressionLevel,
     config: HalfConfig,
     pool: Option<DeflatePool>,
+    retained_output: usize,
 }
 
 impl Compressor {
@@ -397,6 +411,7 @@ impl Compressor {
             level,
             config,
             pool: None,
+            retained_output: OUTPUT_CAPACITY,
         }
     }
 
@@ -422,6 +437,7 @@ impl Compressor {
                 None => Deflate::new(self.level),
             }
         });
+        deflate.retained_output = self.retained_output;
         let res = deflate.compress(input, flush);
         if flush && self.config.no_context_takeover {
             deflate.reset();
@@ -447,6 +463,8 @@ struct Deflate {
     compress: flate2::Compress,
     /// The level `compress` was built with, so a pool only reuses matching state.
     level: CompressionLevel,
+    /// See [`take_output`].
+    retained_output: usize,
 }
 
 impl Deflate {
@@ -456,6 +474,7 @@ impl Deflate {
             output: BytesMut::with_capacity(OUTPUT_CAPACITY),
             compress: flate2::Compress::new(level, false),
             level,
+            retained_output: OUTPUT_CAPACITY,
         }
     }
 
@@ -466,6 +485,7 @@ impl Deflate {
             output: BytesMut::with_capacity(OUTPUT_CAPACITY),
             compress: flate2::Compress::new_with_window_bits(level, false, window_bits),
             level,
+            retained_output: OUTPUT_CAPACITY,
         }
     }
 
@@ -485,7 +505,7 @@ impl Deflate {
             self.flush()
         } else {
             // Return buffered data without flushing
-            Ok(take_output(&mut self.output))
+            Ok(take_output(&mut self.output, self.retained_output))
         }
     }
 
@@ -548,7 +568,7 @@ impl Deflate {
             }
         }
 
-        Ok(take_output(output))
+        Ok(take_output(output, self.retained_output))
     }
 }
 
@@ -570,11 +590,13 @@ fn inflate_error(err: DecompressError) -> io::Error {
 /// The output buffer a compressor or decompressor starts with.
 const OUTPUT_CAPACITY: usize = 1024;
 
-/// Takes the finished output. Small output is split off so the buffer reuses the rest
-/// of its allocation. Large output takes the whole buffer, since a split would leave
-/// the buffer holding that allocation for as long as the state lives.
-fn take_output(output: &mut BytesMut) -> Bytes {
-    if output.len() > OUTPUT_CAPACITY {
+/// Takes the finished output. Output up to `retained` bytes is split off, so the buffer
+/// reclaims its allocation once the caller drops the message. Larger output takes the
+/// whole buffer, since a split would leave the buffer holding that allocation for as
+/// long as the state lives. `retained` is [`OUTPUT_CAPACITY`] unless the connection set
+/// [`crate::Options::retained_buffer_limit`].
+fn take_output(output: &mut BytesMut, retained: usize) -> Bytes {
+    if output.len() > retained {
         mem::take(output).freeze()
     } else {
         output.split().freeze()
@@ -615,6 +637,7 @@ pub struct Decompressor {
     inflate: Option<Inflate>,
     config: HalfConfig,
     pool: Option<DeflatePool>,
+    retained_output: usize,
 }
 
 impl Decompressor {
@@ -624,6 +647,7 @@ impl Decompressor {
             inflate: None,
             config,
             pool: None,
+            retained_output: OUTPUT_CAPACITY,
         }
     }
 
@@ -655,6 +679,7 @@ impl Decompressor {
                 None => Inflate::default(),
             }
         });
+        inflate.retained_output = self.retained_output;
         let res = inflate.decompress(input, stream_end, max_output_size);
         if res.is_err() {
             inflate.output = BytesMut::new();
@@ -685,6 +710,8 @@ struct Inflate {
     /// Once that happens the inflater cannot consume any more input, so the remaining
     /// bytes are dropped and the context is reset before the next message.
     stream_ended: bool,
+    /// See [`take_output`].
+    retained_output: usize,
 }
 
 impl Default for Inflate {
@@ -694,6 +721,7 @@ impl Default for Inflate {
             output: BytesMut::with_capacity(OUTPUT_CAPACITY),
             decompress: flate2::Decompress::new(false),
             stream_ended: false,
+            retained_output: OUTPUT_CAPACITY,
         }
     }
 }
@@ -715,6 +743,7 @@ impl Inflate {
             output: BytesMut::with_capacity(OUTPUT_CAPACITY),
             decompress: flate2::Decompress::new_with_window_bits(false, window_bits),
             stream_ended: false,
+            retained_output: OUTPUT_CAPACITY,
         }
     }
 
@@ -755,7 +784,7 @@ impl Inflate {
 
             Ok(out)
         } else {
-            Ok(take_output(&mut self.output))
+            Ok(take_output(&mut self.output, self.retained_output))
         }
     }
 
@@ -833,7 +862,7 @@ impl Inflate {
 
             let written = (decompressor.total_out() - before_out) as usize;
             if written == 0 && flush == FlushDecompress::None {
-                break Ok(take_output(output));
+                break Ok(take_output(output, self.retained_output));
             }
 
             // SAFETY: The decompressor initialized `written` bytes in the spare capacity.

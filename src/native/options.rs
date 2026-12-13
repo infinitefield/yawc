@@ -100,6 +100,28 @@ pub struct Options {
     /// Default: `None` (8 KiB)
     pub write_buffer_capacity: Option<usize>,
 
+    /// Largest size up to which a connection keeps the buffers it grows, for reuse.
+    ///
+    /// By default a connection gives back what a large message grew its buffers to,
+    /// so each large message allocates again. With a limit, these buffers keep their
+    /// allocation for anything up to the limit and reuse it once the message is
+    /// dropped, so a connection that handles one message at a time stops allocating
+    /// per message:
+    ///
+    /// - the read buffer, after a frame larger than [`Options::read_buffer_capacity`];
+    /// - the buffer that assembles a fragmented message;
+    /// - the deflate output buffers, for both compression and decompression;
+    /// - the write buffer, after a send larger than its capacity and the
+    ///   backpressure boundary.
+    ///
+    /// The limit applies to each buffer separately, so after a large message a
+    /// connection can keep several times the limit. A buffer keeps only what it has
+    /// grown to; nothing is allocated up front. The deflate output buffers already
+    /// keep up to 1 KiB by default, so a limit below 1 KiB has no effect on them.
+    ///
+    /// Default: `None` (buffers give back what a large message grew them to)
+    pub retained_buffer_limit: Option<usize>,
+
     /// Compression settings for the WebSocket connection.
     ///
     /// Compression is based on the Deflate algorithm, with additional configuration available
@@ -617,6 +639,26 @@ impl Options {
         compression.compression_threshold = bytes;
         Self {
             compression: Some(compression),
+            ..self
+        }
+    }
+
+    /// Keeps the read, fragment assembly, deflate output and write buffers for reuse
+    /// up to `bytes` each.
+    ///
+    /// See [`Options::retained_buffer_limit`] for what each buffer keeps.
+    ///
+    /// # Example
+    /// ```
+    /// use yawc::Options;
+    ///
+    /// let options = Options::default()
+    ///     .with_balanced_compression()
+    ///     .with_retained_buffer_limit(256 * 1024);
+    /// ```
+    pub fn with_retained_buffer_limit(self, bytes: usize) -> Self {
+        Self {
+            retained_buffer_limit: Some(bytes),
             ..self
         }
     }

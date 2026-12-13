@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Options::with_retained_buffer_limit` keeps the buffers a connection grows for
+  large messages: the read buffer, the buffer that assembles fragmented
+  messages, the deflate output buffers and the write buffer. Each keeps its
+  allocation for messages up to the limit and reuses it once the message is
+  dropped, so a connection that sends or receives large messages one at a time
+  no longer allocates for each of them. Each buffer keeps up to the limit
+  separately, and only what it has grown to. Without it, buffers give back what
+  a large message grew them to, as before.
+
 ### Fixed
 
 - A connection sends a Close frame before failing on a message that breaks the

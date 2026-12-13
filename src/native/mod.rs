@@ -233,6 +233,7 @@ pub(crate) struct Negotiation {
     pub(crate) max_read_buffer: usize,
     pub(crate) read_buffer_capacity: Option<usize>,
     pub(crate) write_buffer_capacity: Option<usize>,
+    pub(crate) retained_buffer_limit: Option<usize>,
     pub(crate) utf8: bool,
     pub(crate) fragmentation: Option<options::Fragmentation>,
     pub(crate) max_backpressure_write_boundary: Option<usize>,
@@ -262,12 +263,10 @@ impl Negotiation {
             role,
         )?
         .map(|config| {
-            config.with_pool(
-                options
-                    .compression
-                    .as_ref()
-                    .and_then(|deflate| deflate.pool.clone()),
-            )
+            let deflate = options.compression.as_ref();
+            config
+                .with_pool(deflate.and_then(|deflate| deflate.pool.clone()))
+                .with_retained_output(options.retained_buffer_limit)
         });
 
         // The read buffer holds at least two payloads unless told otherwise.
@@ -285,6 +284,7 @@ impl Negotiation {
             max_read_buffer,
             read_buffer_capacity: options.read_buffer_capacity,
             write_buffer_capacity: options.write_buffer_capacity,
+            retained_buffer_limit: options.retained_buffer_limit,
             utf8: options.check_utf8,
             fragmentation: options.fragmentation.clone(),
             max_backpressure_write_boundary: options.max_backpressure_write_boundary,
@@ -502,6 +502,8 @@ struct FragmentLayer {
     fragment_size: Option<usize>,
     /// Maximum buffer size for incoming fragmented messages
     max_read_buffer: usize,
+    /// Assembled messages up to this size leave `incoming_buffer` its allocation.
+    retained: usize,
     /// Timeout for receiving complete fragmented messages
     fragment_timeout: Option<Duration>,
 }
@@ -512,6 +514,7 @@ impl FragmentLayer {
         fragment_size: Option<usize>,
         max_read_buffer: usize,
         fragment_timeout: Option<Duration>,
+        retained: usize,
     ) -> Self {
         Self {
             outgoing_fragments: VecDeque::new(),
@@ -519,6 +522,7 @@ impl FragmentLayer {
             incoming_buffer: BytesMut::new(),
             fragment_size,
             max_read_buffer,
+            retained,
             fragment_timeout,
         }
     }
@@ -625,9 +629,15 @@ impl FragmentLayer {
                     // Assemble complete message
                     frame.opcode = fragment.opcode;
                     frame.is_compressed = fragment.is_compressed;
-                    // Take the whole buffer: a split would leave it holding the
-                    // message's allocation for as long as the connection lives.
-                    frame.payload = mem::take(&mut self.incoming_buffer).freeze();
+                    // A message over the retained limit takes the whole buffer, so
+                    // its allocation leaves with it and the buffer starts over.
+                    // Within the limit it is split off instead: the buffer keeps
+                    // the allocation and reuses it once the message is dropped.
+                    frame.payload = if self.incoming_buffer.len() > self.retained {
+                        mem::take(&mut self.incoming_buffer).freeze()
+                    } else {
+                        self.incoming_buffer.split().freeze()
+                    };
 
                     Ok(Some(frame))
                 } else {
@@ -1340,6 +1350,7 @@ where
                 opts.fragmentation.as_ref().and_then(|f| f.fragment_size),
                 opts.max_read_buffer,
                 opts.fragmentation.as_ref().and_then(|f| f.timeout),
+                opts.retained_buffer_limit.unwrap_or(0),
             ),
             read_error: None,
         }
