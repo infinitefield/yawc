@@ -96,66 +96,13 @@ use crate::{
     Role, WebSocketError,
 };
 
-/// Compact reading state using bit packing (like uWebSockets).
-/// Total size: 16 bytes on 64-bit (vs 24 bytes before)
-#[repr(C)]
+/// A parsed frame header, kept while its payload is still arriving.
 struct ReadState {
-    /// Packed flags: fin (1 bit) | rsv1 (1 bit) | opcode (4 bits) | has_mask (1 bit)
-    flags: u8,
-    /// Masking key bytes (4 bytes)
-    mask: [u8; 4],
-    /// Reserved for alignment (3 bytes)
-    _reserved: [u8; 3],
-    /// Length of the payload (8 bytes)
+    fin: bool,
+    rsv1: bool,
+    opcode: OpCode,
+    mask: Option<[u8; 4]>,
     payload_len: usize,
-}
-
-impl ReadState {
-    #[inline(always)]
-    fn new(
-        fin: bool,
-        rsv1: bool,
-        opcode: OpCode,
-        mask: Option<[u8; 4]>,
-        payload_len: usize,
-    ) -> Self {
-        let flags = ((fin as u8) << 7)
-            | ((rsv1 as u8) << 6)
-            | ((opcode as u8) & 0x0F)
-            | if mask.is_some() { 0x10 } else { 0 };
-
-        Self {
-            flags,
-            mask: mask.unwrap_or([0; 4]),
-            _reserved: [0; 3],
-            payload_len,
-        }
-    }
-
-    #[inline(always)]
-    fn fin(&self) -> bool {
-        self.flags & 0x80 != 0
-    }
-
-    #[inline(always)]
-    fn rsv1(&self) -> bool {
-        self.flags & 0x40 != 0
-    }
-
-    #[inline(always)]
-    fn opcode(&self) -> OpCode {
-        // SAFETY: We only store valid opcodes
-        unsafe { std::mem::transmute(self.flags & 0x0F) }
-    }
-
-    #[inline(always)]
-    fn mask(&self) -> Option<[u8; 4]> {
-        if self.flags & 0x10 != 0 {
-            Some(self.mask)
-        } else {
-            None
-        }
-    }
 }
 
 /// A combined codec that provides both encoding and decoding functionality for WebSocket frames.
@@ -202,7 +149,7 @@ impl codec::Encoder<Frame> for Codec {
 /// and current state. The decoder state changes as each part of the frame (header and payload) is processed.
 pub struct Decoder {
     role: Role,
-    /// Current reading state (header or payload).
+    /// Header of the frame whose payload has not fully arrived, if any.
     state: Option<ReadState>,
     /// Maximum allowed size for the frame payload.
     max_payload_size: usize,
@@ -223,49 +170,12 @@ impl Decoder {
             max_payload_size,
         }
     }
-}
 
-impl codec::Decoder for Decoder {
-    type Item = Frame;
-    type Error = WebSocketError;
-
-    /// Decodes WebSocket frames from a `BytesMut` buffer, managing header and payload parsing.
+    /// Parses a frame header, consuming it from `src`.
     ///
-    /// The `decode` function parses the header and payload in stages, maintaining state across calls.
-    /// It handles control frame validation, masking, payload length constraints, and checks for
-    /// reserved bits. This function transitions between states based on the completeness of the data
-    /// in the buffer, returning a decoded `Frame` once all parts are processed.
-    ///
-    /// # Parameters
-    /// - `src`: A mutable reference to a `BytesMut` buffer containing the raw frame data.
-    ///
-    /// # Returns
-    /// - `Ok(Some(Frame))`: Returns a fully decoded `Frame` when successful.
-    /// - `Ok(None)`: Indicates more data is needed to complete the frame.
-    /// - `Err(WebSocketError)`: If a protocol violation or invalid frame structure is detected.
-    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        // If we have a partial frame state, try to complete it
-        if let Some(state) = self.state.take() {
-            if src.remaining() < state.payload_len {
-                self.state = Some(state);
-                return Ok(None);
-            }
-
-            // We have enough data for the payload
-            if self.role == Role::Server {
-                let Some(mask) = state.mask() else {
-                    return Err(WebSocketError::InvalidFragment);
-                };
-                crate::mask::apply_mask(&mut src[..state.payload_len], mask);
-            }
-
-            let payload = src.split_to(state.payload_len).freeze();
-            let mut frame = Frame::new(state.fin(), state.opcode(), state.mask(), payload);
-            frame.is_compressed = state.rsv1();
-            return Ok(Some(frame));
-        }
-
-        // Parse new frame header
+    /// Returns `Ok(None)` and consumes nothing while the header is incomplete.
+    #[inline]
+    fn decode_head(&self, src: &mut BytesMut) -> Result<Option<ReadState>, WebSocketError> {
         if src.remaining() < 2 {
             return Ok(None);
         }
@@ -298,17 +208,10 @@ impl codec::Decoder for Decoder {
         src.advance(2);
 
         // Parse payload length
-        let payload_len: usize = match extra {
-            0 => usize::from(length_code),
-            2 => src.get_u16() as usize,
-            #[cfg(target_pointer_width = "64")]
-            8 => src.get_u64() as usize,
-            #[cfg(any(target_pointer_width = "16", target_pointer_width = "32"))]
-            8 => match usize::try_from(src.get_u64()) {
-                Ok(length) => length,
-                Err(_) => return Err(WebSocketError::FrameTooLarge),
-            },
-            _ => unreachable!(),
+        let payload_len = match length_code {
+            126 => usize::from(src.get_u16()),
+            127 => usize::try_from(src.get_u64()).map_err(|_| WebSocketError::FrameTooLarge)?,
+            _ => usize::from(length_code),
         };
 
         // Parse optional mask
@@ -329,24 +232,63 @@ impl codec::Decoder for Decoder {
             return Err(WebSocketError::FrameTooLarge);
         }
 
+        Ok(Some(ReadState {
+            fin,
+            rsv1,
+            opcode,
+            mask,
+            payload_len,
+        }))
+    }
+}
+
+impl codec::Decoder for Decoder {
+    type Item = Frame;
+    type Error = WebSocketError;
+
+    /// Decodes WebSocket frames from a `BytesMut` buffer, managing header and payload parsing.
+    ///
+    /// The `decode` function parses the header and payload in stages, maintaining state across calls.
+    /// It handles control frame validation, masking, payload length constraints, and checks for
+    /// reserved bits. This function transitions between states based on the completeness of the data
+    /// in the buffer, returning a decoded `Frame` once all parts are processed.
+    ///
+    /// # Parameters
+    /// - `src`: A mutable reference to a `BytesMut` buffer containing the raw frame data.
+    ///
+    /// # Returns
+    /// - `Ok(Some(Frame))`: Returns a fully decoded `Frame` when successful.
+    /// - `Ok(None)`: Indicates more data is needed to complete the frame.
+    /// - `Err(WebSocketError)`: If a protocol violation or invalid frame structure is detected.
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        // Resume the frame whose header was already parsed, or parse a new header
+        let state = match self.state.take() {
+            Some(state) => state,
+            None => {
+                let Some(state) = self.decode_head(src)? else {
+                    return Ok(None);
+                };
+                state
+            }
+        };
+
         // Check if we have the full payload
-        if src.remaining() < payload_len {
+        if src.remaining() < state.payload_len {
             // Save state and wait for more data
-            self.state = Some(ReadState::new(fin, rsv1, opcode, mask, payload_len));
+            self.state = Some(state);
             return Ok(None);
         }
 
-        // We have everything, decode immediately
         if self.role == Role::Server {
-            let Some(mask) = mask else {
+            let Some(mask) = state.mask else {
                 return Err(WebSocketError::InvalidFragment);
             };
-            crate::mask::apply_mask(&mut src[..payload_len], mask);
+            crate::mask::apply_mask(&mut src[..state.payload_len], mask);
         }
 
-        let payload = src.split_to(payload_len).freeze();
-        let mut frame = Frame::new(fin, opcode, mask, payload);
-        frame.is_compressed = rsv1;
+        let payload = src.split_to(state.payload_len).freeze();
+        let mut frame = Frame::new(state.fin, state.opcode, state.mask, payload);
+        frame.is_compressed = state.rsv1;
         Ok(Some(frame))
     }
 }

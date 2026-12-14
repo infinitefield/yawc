@@ -104,7 +104,6 @@ impl From<u16> for CloseCode {
             1012 => Restart,
             1013 => Again,
             1015 => Tls,
-            1..=999 => Bad(code),
             1016..=2999 => Reserved(code),
             3000..=3999 => Iana(code),
             4000..=4999 => Library(code),
@@ -130,10 +129,7 @@ impl From<CloseCode> for u16 {
             Restart => 1012,
             Again => 1013,
             Tls => 1015,
-            Reserved(code) => code,
-            Iana(code) => code,
-            Library(code) => code,
-            Bad(code) => code,
+            Reserved(code) | Iana(code) | Library(code) | Bad(code) => code,
         }
     }
 }
