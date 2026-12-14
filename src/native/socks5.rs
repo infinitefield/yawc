@@ -106,20 +106,20 @@ impl AddressType {
 #[derive(Debug, Clone)]
 pub struct Proxy {
     /// Where the proxy listens.
-    pub(crate) host: Host<String>,
+    host: Host<String>,
     /// The proxy's port, defaulting to 1080.
-    pub(crate) port: u16,
+    port: u16,
     /// Credentials for RFC 1929 username/password authentication, if the proxy wants any.
-    pub(crate) auth: Option<Auth>,
+    auth: Option<Auth>,
     /// Whether the proxy resolves the target hostname, rather than this client.
-    pub(crate) remote_dns: bool,
+    remote_dns: bool,
 }
 
 /// RFC 1929 username/password credentials.
 #[derive(Debug, Clone)]
-pub(crate) struct Auth {
-    pub(crate) username: String,
-    pub(crate) password: Password,
+struct Auth {
+    username: String,
+    password: Password,
 }
 
 /// A password that stays out of logs.
@@ -127,7 +127,7 @@ pub(crate) struct Auth {
 /// `Proxy` derives `Debug` so it can be printed while debugging a connection, and this
 /// keeps that from spilling the credential.
 #[derive(Clone)]
-pub(crate) struct Password(pub(crate) String);
+struct Password(String);
 
 impl fmt::Debug for Password {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -234,7 +234,7 @@ fn decode(value: &str) -> Result<String> {
 ///
 /// A hostname is what `socks5h://` sends, leaving resolution to the proxy. An address is
 /// what `socks5://` sends, and what a caller who pinned the address gets either way.
-pub(crate) enum Target {
+enum Target {
     /// Resolved by the proxy.
     Domain { host: String, port: u16 },
     /// Resolved by this client.
@@ -245,7 +245,7 @@ pub(crate) enum Target {
 ///
 /// On return the stream carries nothing but the tunnel, so TLS and the WebSocket
 /// handshake run over it exactly as they would over a direct socket.
-pub(crate) async fn connect<S>(stream: &mut S, proxy: &Proxy, target: &Target) -> Result<()>
+async fn connect<S>(stream: &mut S, proxy: &Proxy, target: &Target) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -446,20 +446,14 @@ impl fmt::Display for ReplyCode {
 
 impl Proxy {
     /// Connects to the proxy itself, from `local_address` when one is given.
-    pub(crate) async fn dial(&self, local_address: Option<IpAddr>) -> Result<TcpStream> {
+    async fn dial(&self, local_address: Option<IpAddr>) -> Result<TcpStream> {
         let stream = match &self.host {
-            Host::Domain(domain) => {
-                connect_tcp(local_address, (domain.as_str(), self.port)).await?
-            }
-            Host::Ipv4(ip) => {
-                connect_tcp(local_address, SocketAddr::from((*ip, self.port))).await?
-            }
-            Host::Ipv6(ip) => {
-                connect_tcp(local_address, SocketAddr::from((*ip, self.port))).await?
-            }
+            Host::Domain(domain) => connect_tcp(local_address, (domain.as_str(), self.port)).await,
+            Host::Ipv4(ip) => connect_tcp(local_address, (*ip, self.port)).await,
+            Host::Ipv6(ip) => connect_tcp(local_address, (*ip, self.port)).await,
         };
 
-        Ok(stream)
+        Ok(stream?)
     }
 
     /// Works out what the proxy should be asked to connect to.
@@ -467,7 +461,7 @@ impl Proxy {
     /// An address the caller pinned is used as it stands. Otherwise a hostname is either
     /// passed on for the proxy to resolve, which is what `socks5h://` means, or resolved
     /// here first.
-    pub(crate) async fn target(&self, url: &Url, pinned: Option<SocketAddr>) -> Result<Target> {
+    async fn target(&self, url: &Url, pinned: Option<SocketAddr>) -> Result<Target> {
         if let Some(addr) = pinned {
             return Ok(Target::Addr(addr));
         }
@@ -576,10 +570,6 @@ mod tests {
             proxy("socks5h://proxy.example:1080").host,
             Host::Domain("proxy.example".to_string())
         );
-    }
-
-    #[test]
-    fn an_ip_literal_is_recognised_as_an_ip_host() {
         assert_eq!(
             proxy("socks5h://127.0.0.1:1080").host,
             Host::<String>::Ipv4("127.0.0.1".parse().expect("addr"))
@@ -672,11 +662,36 @@ mod tests {
     /// A successful `CONNECT` reply bound to 0.0.0.0:0.
     const OK_REPLY: &[u8] = &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
 
+    /// The length of a `CONNECT` request for `example.com:443`.
+    const REQUEST_LEN: usize = 4 + 1 + 11 + 2;
+
     fn target(host: &str, port: u16) -> Target {
         Target::Domain {
             host: host.to_string(),
             port,
         }
+    }
+
+    /// Connects to `example.com:443` through a fake proxy and returns the error.
+    ///
+    /// The fake proxy plays `exchanges` in order, each the number of bytes to read and
+    /// the reply to write, then hangs up.
+    async fn connect_error(
+        url: &str,
+        exchanges: &'static [(usize, &'static [u8])],
+    ) -> WebSocketError {
+        let (mut client, mut server) = duplex(1024);
+
+        tokio::spawn(async move {
+            for &(request_len, reply) in exchanges {
+                let _ = read_n(&mut server, request_len).await;
+                server.write_all(reply).await.expect("write");
+            }
+        });
+
+        connect(&mut client, &proxy(url), &target("example.com", 443))
+            .await
+            .unwrap_err()
     }
 
     #[tokio::test]
@@ -688,7 +703,7 @@ mod tests {
             assert_eq!(read_n(&mut server, 3).await, [5, 1, 0]);
             server.write_all(&[5, 0]).await.expect("write");
 
-            let request = read_n(&mut server, 4 + 1 + 11 + 2).await;
+            let request = read_n(&mut server, REQUEST_LEN).await;
             assert_eq!(request, b"\x05\x01\x00\x03\x0bexample.com\x01\xbb");
 
             server.write_all(OK_REPLY).await.expect("write");
@@ -712,7 +727,7 @@ mod tests {
             assert_eq!(read_n(&mut server, 11).await, b"\x01\x04user\x04pass");
             server.write_all(&[1, 0]).await.expect("write");
 
-            let _ = read_n(&mut server, 4 + 1 + 11 + 2).await;
+            let _ = read_n(&mut server, REQUEST_LEN).await;
             server.write_all(OK_REPLY).await.expect("write");
         });
 
@@ -724,19 +739,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_rejected_password_fails_the_connection() {
-        let (mut client, mut server) = duplex(1024);
-        let proxy = proxy("socks5h://user:pass@127.0.0.1:1080");
-
-        tokio::spawn(async move {
-            let _ = read_n(&mut server, 4).await;
-            server.write_all(&[5, 2]).await.expect("write");
-            let _ = read_n(&mut server, 11).await;
-            server.write_all(&[1, 1]).await.expect("write");
-        });
-
-        let err = connect(&mut client, &proxy, &target("example.com", 443))
-            .await
-            .unwrap_err();
+        let err = connect_error(
+            "socks5h://user:pass@127.0.0.1:1080",
+            &[(4, &[5, 2]), (11, &[1, 1])],
+        )
+        .await;
         assert!(
             matches!(err, WebSocketError::Socks5(Socks5Error::AuthFailed(1))),
             "{err:?}"
@@ -745,17 +752,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_proxy_that_accepts_no_method_fails_the_connection() {
-        let (mut client, mut server) = duplex(1024);
-        let proxy = proxy("socks5h://127.0.0.1:1080");
-
-        tokio::spawn(async move {
-            let _ = read_n(&mut server, 3).await;
-            server.write_all(&[5, 0xFF]).await.expect("write");
-        });
-
-        let err = connect(&mut client, &proxy, &target("example.com", 443))
-            .await
-            .unwrap_err();
+        let err = connect_error("socks5h://127.0.0.1:1080", &[(3, &[5, 0xFF])]).await;
         assert!(
             matches!(err, WebSocketError::Socks5(Socks5Error::NoAcceptableAuth)),
             "{err:?}"
@@ -764,18 +761,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_method_that_was_never_offered_fails_the_connection() {
-        let (mut client, mut server) = duplex(1024);
-        let proxy = proxy("socks5h://127.0.0.1:1080");
-
-        tokio::spawn(async move {
-            let _ = read_n(&mut server, 3).await;
-            // Username/password, which a proxy without credentials never offered.
-            server.write_all(&[5, 2]).await.expect("write");
-        });
-
-        let err = connect(&mut client, &proxy, &target("example.com", 443))
-            .await
-            .unwrap_err();
+        // Username/password, which a proxy without credentials never offered.
+        let err = connect_error("socks5h://127.0.0.1:1080", &[(3, &[5, 2])]).await;
         assert!(
             matches!(
                 err,
@@ -787,17 +774,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_greeting_from_another_version_fails_the_connection() {
-        let (mut client, mut server) = duplex(1024);
-        let proxy = proxy("socks5h://127.0.0.1:1080");
-
-        tokio::spawn(async move {
-            let _ = read_n(&mut server, 3).await;
-            server.write_all(&[4, 0]).await.expect("write");
-        });
-
-        let err = connect(&mut client, &proxy, &target("example.com", 443))
-            .await
-            .unwrap_err();
+        let err = connect_error("socks5h://127.0.0.1:1080", &[(3, &[4, 0])]).await;
         assert!(
             matches!(
                 err,
@@ -809,22 +786,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_code_becomes_a_typed_error() {
-        let (mut client, mut server) = duplex(1024);
-        let proxy = proxy("socks5h://127.0.0.1:1080");
-
-        tokio::spawn(async move {
-            let _ = read_n(&mut server, 3).await;
-            server.write_all(&[5, 0]).await.expect("write");
-            let _ = read_n(&mut server, 4 + 1 + 11 + 2).await;
-            server
-                .write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])
-                .await
-                .expect("write");
-        });
-
-        let err = connect(&mut client, &proxy, &target("example.com", 443))
-            .await
-            .unwrap_err();
+        let err = connect_error(
+            "socks5h://127.0.0.1:1080",
+            &[(3, &[5, 0]), (REQUEST_LEN, &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])],
+        )
+        .await;
         assert!(
             matches!(
                 err,
@@ -889,7 +855,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = read_n(&mut server, 3).await;
             server.write_all(&[5, 0]).await.expect("write");
-            let _ = read_n(&mut server, 4 + 1 + 11 + 2).await;
+            let _ = read_n(&mut server, REQUEST_LEN).await;
 
             // A reply bound to an IPv6 address, immediately followed by tunnelled data.
             let mut reply = vec![5, 0, 0, 4];
@@ -910,19 +876,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_bound_address_of_an_unknown_type_fails_the_connection() {
-        let (mut client, mut server) = duplex(1024);
-        let proxy = proxy("socks5h://127.0.0.1:1080");
-
-        tokio::spawn(async move {
-            let _ = read_n(&mut server, 3).await;
-            server.write_all(&[5, 0]).await.expect("write");
-            let _ = read_n(&mut server, 4 + 1 + 11 + 2).await;
-            server.write_all(&[5, 0, 0, 9, 0, 0]).await.expect("write");
-        });
-
-        let err = connect(&mut client, &proxy, &target("example.com", 443))
-            .await
-            .unwrap_err();
+        let err = connect_error(
+            "socks5h://127.0.0.1:1080",
+            &[(3, &[5, 0]), (REQUEST_LEN, &[5, 0, 0, 9, 0, 0])],
+        )
+        .await;
         assert!(
             matches!(
                 err,
@@ -948,20 +906,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_truncated_reply_is_an_io_error() {
-        let (mut client, mut server) = duplex(1024);
-        let proxy = proxy("socks5h://127.0.0.1:1080");
-
-        tokio::spawn(async move {
-            let _ = read_n(&mut server, 3).await;
-            server.write_all(&[5, 0]).await.expect("write");
-            let _ = read_n(&mut server, 4 + 1 + 11 + 2).await;
-            server.write_all(&[5, 0, 0]).await.expect("write");
-            drop(server);
-        });
-
-        let err = connect(&mut client, &proxy, &target("example.com", 443))
-            .await
-            .unwrap_err();
+        let err = connect_error(
+            "socks5h://127.0.0.1:1080",
+            &[(3, &[5, 0]), (REQUEST_LEN, &[5, 0, 0])],
+        )
+        .await;
         assert!(err.is_io_error(), "{err:?}");
     }
 }

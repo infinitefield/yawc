@@ -37,7 +37,7 @@ use super::{HttpRequestBuilder, HttpStream, HttpWebSocket, Negotiation, Options,
 use crate::{compression::WebSocketExtensions, Result, WebSocketError};
 
 /// The value of the `:protocol` pseudo-header identifying a WebSocket stream.
-pub(super) const WEBSOCKET_PROTOCOL: &str = "websocket";
+const WEBSOCKET_PROTOCOL: &str = "websocket";
 
 /// Returns whether a request is an RFC 8441 extended CONNECT for WebSockets.
 ///
@@ -58,7 +58,7 @@ pub(super) fn is_extended_connect(method: &Method, extensions: &Extensions) -> b
 ///
 /// `builder` carries any caller-supplied headers. The URL supplies the authority and
 /// path; the scheme is mapped from `ws`/`wss` to `http`/`https` as RFC 8441 requires.
-pub(super) fn build_request(
+fn build_request(
     url: &Url,
     options: &Options,
     builder: HttpRequestBuilder,
@@ -69,15 +69,9 @@ pub(super) fn build_request(
         _ => return Err(WebSocketError::InvalidHttpScheme),
     };
 
-    let host = url.host().expect("hostname").to_string();
-    let authority = if let Some(port) = url.port() {
-        format!("{host}:{port}")
-    } else {
-        host
-    };
-
-    let path = &url[url::Position::BeforePath..];
-    let uri = format!("{scheme}://{authority}{path}");
+    // Everything after the scheme and userinfo: the host, a non-default port, then the
+    // path and query.
+    let uri = format!("{scheme}://{}", &url[url::Position::BeforeHost..]);
 
     // RFC 8441 section 5: no Sec-WebSocket-Key, no Upgrade, no Connection.
     let mut request = builder
@@ -113,7 +107,7 @@ pub(super) fn build_request(
 ///
 /// Unlike the HTTP/1.1 handshake this accepts `200` and has no `Sec-WebSocket-Accept`,
 /// `Upgrade` or `Connection` headers to validate.
-pub(super) fn verify<B>(response: &Response<B>, options: Options) -> Result<Negotiation> {
+fn verify<B>(response: &Response<B>, options: Options) -> Result<Negotiation> {
     if response.status() != StatusCode::OK {
         return Err(WebSocketError::InvalidStatusCode(
             response.status().as_u16(),
@@ -239,6 +233,38 @@ mod tests {
     }
 
     #[test]
+    fn request_uri_is_the_url_with_an_http_scheme() {
+        for (url, uri) in [
+            // Domain, IPv4 and IPv6 hosts without a port.
+            ("wss://example.com/chat", "https://example.com/chat"),
+            ("ws://127.0.0.1/chat", "http://127.0.0.1/chat"),
+            ("wss://[::1]/chat", "https://[::1]/chat"),
+            // An explicit default port is dropped, any other port is kept.
+            ("wss://example.com:443/chat", "https://example.com/chat"),
+            ("ws://example.com:80/chat", "http://example.com/chat"),
+            ("ws://example.com:443/chat", "http://example.com:443/chat"),
+            (
+                "wss://example.com:8443/chat",
+                "https://example.com:8443/chat",
+            ),
+            ("ws://127.0.0.1:8080/chat", "http://127.0.0.1:8080/chat"),
+            ("ws://[::1]:8080/chat", "http://[::1]:8080/chat"),
+            // The query is kept, userinfo is not, and an empty path is `/`.
+            (
+                "wss://example.com/chat?room=1",
+                "https://example.com/chat?room=1",
+            ),
+            (
+                "wss://user:pass@example.com:8443",
+                "https://example.com:8443/",
+            ),
+        ] {
+            let req = request(url, Options::default());
+            assert_eq!(req.uri().to_string(), uri, "{url}");
+        }
+    }
+
+    #[test]
     fn caller_cannot_override_the_websocket_version() {
         // A caller-supplied version must be replaced, not appended, or the request goes
         // out with two conflicting values and the server picks whichever it reads first.
@@ -335,16 +361,22 @@ mod tests {
         assert!(!is_extended_connect(req.method(), req.extensions()));
     }
 
-    #[test]
-    fn upgrade_rejects_wrong_version() {
+    /// An extended CONNECT for a WebSocket, as a server receives it.
+    fn extended_connect(version: &str) -> Request<()> {
         let mut req = Request::builder()
             .method(Method::CONNECT)
             .uri("https://example.com/chat")
-            .header(header::SEC_WEBSOCKET_VERSION, "8")
+            .header(header::SEC_WEBSOCKET_VERSION, version)
             .body(())
             .unwrap();
         req.extensions_mut()
             .insert(Protocol::from_static(WEBSOCKET_PROTOCOL));
+        req
+    }
+
+    #[test]
+    fn upgrade_rejects_wrong_version() {
+        let mut req = extended_connect("8");
 
         let err = crate::WebSocket::upgrade_with_options(&mut req, Options::default()).unwrap_err();
         assert!(matches!(err, WebSocketError::InvalidSecWebsocketVersion));
@@ -352,14 +384,7 @@ mod tests {
 
     #[test]
     fn upgrade_answers_200_without_accept_header() {
-        let mut req = Request::builder()
-            .method(Method::CONNECT)
-            .uri("https://example.com/chat")
-            .header(header::SEC_WEBSOCKET_VERSION, "13")
-            .body(())
-            .unwrap();
-        req.extensions_mut()
-            .insert(Protocol::from_static(WEBSOCKET_PROTOCOL));
+        let mut req = extended_connect("13");
 
         let (response, _fut) =
             crate::WebSocket::upgrade_with_options(&mut req, Options::default()).unwrap();
@@ -375,15 +400,11 @@ mod tests {
 
     #[test]
     fn upgrade_negotiates_compression() {
-        let mut req = Request::builder()
-            .method(Method::CONNECT)
-            .uri("https://example.com/chat")
-            .header(header::SEC_WEBSOCKET_VERSION, "13")
-            .header(header::SEC_WEBSOCKET_EXTENSIONS, "permessage-deflate")
-            .body(())
-            .unwrap();
-        req.extensions_mut()
-            .insert(Protocol::from_static(WEBSOCKET_PROTOCOL));
+        let mut req = extended_connect("13");
+        req.headers_mut().insert(
+            header::SEC_WEBSOCKET_EXTENSIONS,
+            HeaderValue::from_static("permessage-deflate"),
+        );
 
         let (response, _fut) = crate::WebSocket::upgrade_with_options(
             &mut req,
