@@ -56,7 +56,7 @@ use std::{
     task::{ready, Context, Poll},
 };
 
-use crate::{close::CloseCode, codec, Negotiation, OpCode, Result, Role};
+use crate::{close::CloseCode, codec, frame::MAX_HEAD_SIZE, Negotiation, OpCode, Result, Role};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{Sink, Stream};
@@ -173,6 +173,8 @@ pub struct Streaming<S> {
     read_buffer_capacity: usize,
     // frames up to this size leave the read buffer as large as they made it
     read_buffer_retained: usize,
+    // the read buffer grew past its retained limit and is replaced once drained
+    read_buffer_grown: bool,
     // size the write buffer returns to after it grew past the backpressure boundary
     write_buffer_capacity: usize,
     // the write buffer keeps what it grows to up to this size
@@ -222,7 +224,10 @@ where
                 .read_buffer_capacity
                 .unwrap_or(DEFAULT_BUFFER_CAPACITY),
             read_buffer_retained: negotiated.retained_buffer_limit.unwrap_or(0),
-            write_buffer_retained: negotiated.retained_buffer_limit.unwrap_or(0),
+            read_buffer_grown: false,
+            write_buffer_retained: negotiated
+                .retained_buffer_limit
+                .map_or(0, |limit| limit.saturating_add(MAX_HEAD_SIZE)),
             write_buffer_capacity: negotiated
                 .write_buffer_capacity
                 .unwrap_or(DEFAULT_BUFFER_CAPACITY),
@@ -321,16 +326,20 @@ where
     ///
     /// The frame's payload shares the buffer's allocation, so the buffer keeps all of
     /// it until replaced. Bytes of the next frame already read are kept, unless there
-    /// are more than fit, in which case the next frame shrinks it instead. A frame within
-    /// [`Options::retained_buffer_limit`] leaves the buffer as it is.
+    /// are more than fit, in which case a later frame shrinks it once the buffer drains
+    /// back to `read_buffer_capacity`. A frame within [`Options::retained_buffer_limit`]
+    /// does not trigger shrinking on its own.
     fn release_read_buffer(&mut self, frame_len: usize) {
         let capacity = self.read_buffer_capacity;
-        if frame_len <= self.read_buffer_retained {
-            return;
+        if frame_len > capacity.max(self.read_buffer_retained) {
+            self.read_buffer_grown = true;
         }
-        let buffer = self.stream.read_buffer_mut();
-        if frame_len > capacity && buffer.len() <= capacity {
-            set_capacity(buffer, capacity);
+        if self.read_buffer_grown {
+            let buffer = self.stream.read_buffer_mut();
+            if buffer.len() <= capacity {
+                set_capacity(buffer, capacity);
+                self.read_buffer_grown = false;
+            }
         }
     }
 
@@ -707,6 +716,41 @@ mod capacity_tests {
             stream.next_frame().await,
             Err(WebSocketError::FrameTooLarge)
         ));
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_with_buffered_next_frame_shrinks_read_buffer() {
+        let options = Options::default()
+            .with_read_buffer_capacity(512)
+            .with_retained_buffer_limit(1024);
+        let negotiated = Negotiation::new(None, &options, Role::Client).unwrap();
+
+        let mut wire = BytesMut::new();
+        let mut encoder = codec::Encoder::new(Role::Server);
+        tokio_util::codec::Encoder::encode(
+            &mut encoder,
+            Frame::binary(vec![b'a'; 2048]),
+            &mut wire,
+        )
+        .unwrap();
+        tokio_util::codec::Encoder::encode(&mut encoder, Frame::binary(vec![b'b'; 600]), &mut wire)
+            .unwrap();
+
+        let (io, _peer) = duplex(1);
+        let mut stream = Streaming::new(Role::Client, io, wire.freeze(), &negotiated);
+
+        let first = stream.next_frame().await.unwrap();
+        assert_eq!(first.payload().len(), 2048);
+        drop(first);
+        // The second frame (> 512 bytes) is still buffered, so shrinking waits.
+        assert!(stream.stream.read_buffer().capacity() > 512);
+
+        let second = stream.next_frame().await.unwrap();
+        assert_eq!(second.payload().len(), 600);
+        drop(second);
+        // The second frame was within the retained limit, but the earlier oversized
+        // frame still causes the drained buffer to shrink back to read_buffer_capacity.
+        assert_eq!(stream.stream.read_buffer().capacity(), 512);
     }
 }
 

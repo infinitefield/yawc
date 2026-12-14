@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- `Options` gains `retained_buffer_limit`. Struct literals that list every
+  field need it or `..Default::default()`.
+
 ### Added
 
 - **`Options::with_retained_buffer_limit(size)`**: the read, fragment assembly,

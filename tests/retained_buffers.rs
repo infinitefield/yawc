@@ -26,8 +26,12 @@ enum Sender {
 
 /// Allocations while one side sends and the other receives the last 16 of 48 large
 /// messages, the sender fragmenting them into `fragment`-sized frames if set.
-async fn message_allocations(options: Options, sender: Sender, fragment: Option<usize>) -> usize {
-    let extensions = Some("permessage-deflate");
+async fn message_allocations(
+    options: Options,
+    extensions: Option<&str>,
+    sender: Sender,
+    fragment: Option<usize>,
+) -> usize {
     let sender_options = match fragment {
         Some(size) => options.clone().with_max_fragment_size(size),
         None => options.clone(),
@@ -36,14 +40,14 @@ async fn message_allocations(options: Options, sender: Sender, fragment: Option<
         Sender::Client => (sender_options, options),
         Sender::Server => (options, sender_options),
     };
-    // Room for a whole compressed message, so a send completes before its receive.
+    // Room for a whole message, so a send completes before its receive.
     let (client_io, server_io) = duplex(1 << 20);
     let server =
         WebSocket::from_stream_with_extensions(server_io, Role::Server, extensions, server_options)
-            .expect("the server accepts permessage-deflate");
+            .expect("the server accepts options");
     let client =
         WebSocket::from_stream_with_extensions(client_io, Role::Client, extensions, client_options)
-            .expect("the client accepts permessage-deflate");
+            .expect("the client accepts options");
     let (mut tx, mut rx) = match sender {
         Sender::Client => (client, server),
         Sender::Server => (server, client),
@@ -70,24 +74,32 @@ async fn large_messages_reuse_retained_buffers() {
     // The sender grows its deflate output and write buffers; the receiver its read
     // buffer for whole frames, its assembly buffer for fragments, and its inflate
     // output buffer.
-    for sender in [Sender::Client, Sender::Server] {
-        for fragment in [None, Some(16 * 1024)] {
-            let options = Options::default().with_balanced_compression();
-            let default = message_allocations(options.clone(), sender, fragment).await;
-            assert!(
-                default > 0,
-                "the default gives grown buffers away ({sender:?}, {fragment:?})"
-            );
-            let retained = message_allocations(
-                options.with_retained_buffer_limit(payload_len),
-                sender,
-                fragment,
-            )
-            .await;
-            assert_eq!(
-                retained, 0,
-                "retained buffers allocated per message ({sender:?}, {fragment:?})"
-            );
+    for (extensions, base) in [
+        (
+            Some("permessage-deflate"),
+            Options::default().with_balanced_compression(),
+        ),
+        (None, Options::default().without_compression()),
+    ] {
+        for sender in [Sender::Client, Sender::Server] {
+            for fragment in [None, Some(16 * 1024)] {
+                let default = message_allocations(base.clone(), extensions, sender, fragment).await;
+                assert!(
+                    default > 0,
+                    "the default gives grown buffers away ({extensions:?}, {sender:?}, {fragment:?})"
+                );
+                let retained = message_allocations(
+                    base.clone().with_retained_buffer_limit(payload_len),
+                    extensions,
+                    sender,
+                    fragment,
+                )
+                .await;
+                assert_eq!(
+                    retained, 0,
+                    "retained buffers allocated per message ({extensions:?}, {sender:?}, {fragment:?})"
+                );
+            }
         }
     }
 }
