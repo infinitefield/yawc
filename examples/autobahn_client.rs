@@ -1,7 +1,6 @@
 use anyhow::Result;
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::time::Duration;
 use url::Url;
 use yawc::{close::CloseCode, frame::OpCode, Frame, Options, TcpWebSocket, WebSocket};
@@ -129,32 +128,18 @@ async fn main() -> Result<()> {
 
     log::debug!("Loading info for {count} cases in parallel...");
 
-    // Load all case info in parallel
-    let case_info_futures: Vec<_> = (1..=count)
-        .map(|case| async move {
-            let case_id = get_case_info(case).await;
-            (case, case_id)
-        })
-        .collect();
-
-    let case_infos: Vec<_> = futures::future::join_all(case_info_futures).await;
-
-    // Build a map of case number to case ID
-    let mut case_id_map = HashMap::new();
-    for (case, case_id) in case_infos {
-        case_id_map.insert(case, case_id);
-    }
+    // Load all case info in parallel. The ID of case N is at index N - 1.
+    let case_ids = futures::future::join_all((1..=count).map(get_case_info)).await;
 
     log::debug!("Running {count} cases sequentially");
 
-    for case in 1..=count {
+    for (case, case_id_str) in (1..=count).zip(&case_ids) {
         if case % 10 == 0 {
             let mut ws = connect("updateReports?agent=websocket", None).await?;
             ws.send(Frame::close(CloseCode::Normal, [])).await?;
             ws.close().await?;
         }
 
-        let case_id_str = case_id_map.get(&case).map(|s| s.as_str()).unwrap();
         log::debug!("Running case {case_id_str}");
 
         let mut ws = connect(

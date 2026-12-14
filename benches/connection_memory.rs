@@ -14,16 +14,12 @@
 //! cargo bench --bench connection_memory --features zlib
 //! CONNECTIONS=10000 cargo bench --bench connection_memory
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
     collections::VecDeque,
     env, fs,
     io::Result as IoResult,
     mem,
     pin::Pin,
-    sync::{
-        atomic::{AtomicIsize, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -32,44 +28,9 @@ use futures::{FutureExt, SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use yawc::{DeflatePool, Frame, OpCode, Options, Role, WebSocket};
 
-struct CountingAllocator;
-
-static LIVE: AtomicIsize = AtomicIsize::new(0);
-
-fn add_live(bytes: usize) {
-    LIVE.fetch_add(bytes as isize, Ordering::Relaxed);
-}
-
-fn sub_live(bytes: usize) {
-    LIVE.fetch_sub(bytes as isize, Ordering::Relaxed);
-}
-
-// SAFETY: Every operation delegates to System with the original pointer and layout.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        add_live(layout.size());
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        add_live(layout.size());
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        sub_live(layout.size());
-        add_live(size);
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        sub_live(layout.size());
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+// The counting allocator the allocation tests use.
+#[path = "../tests/common/mod.rs"]
+mod common;
 
 /// A small client request, shaped like a Nostr `REQ`.
 const REQUEST: &str = r#"["REQ","subscription-1",{"kinds":[1],"limit":10}]"#;
@@ -276,7 +237,7 @@ struct Snapshot {
 impl Snapshot {
     fn take() -> Self {
         Self {
-            heap: LIVE.load(Ordering::Relaxed),
+            heap: common::live_bytes(),
             rss_kib: rss_anon_kib(),
         }
     }

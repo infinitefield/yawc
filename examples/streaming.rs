@@ -46,19 +46,13 @@ async fn main() -> anyhow::Result<()> {
     log::info!("Waiting for fragmented message...");
 
     // Process fragments as they arrive
-    loop {
-        // Use the convenience method instead of manual polling
-        let frame = match stream.next().await {
-            Some(frame) => frame,
-            None => break,
-        };
-
+    while let Some(frame) = stream.next().await {
         let (opcode, is_fin, payload) = frame.into_parts();
 
         fragment_count += 1;
 
         match opcode {
-            OpCode::Text | OpCode::Binary => {
+            OpCode::Text | OpCode::Binary | OpCode::Continuation => {
                 log::info!(
                     "Received fragment {}: {} bytes (FIN={})",
                     fragment_count,
@@ -67,23 +61,6 @@ async fn main() -> anyhow::Result<()> {
                 );
 
                 // Write directly to disk without accumulating in memory
-                file.write_all(&payload[..])?;
-                total_bytes += payload.len();
-
-                if is_fin {
-                    log::info!("Message complete");
-                    break;
-                }
-            }
-            OpCode::Continuation => {
-                log::info!(
-                    "Received fragment {}: {} bytes (FIN={})",
-                    fragment_count,
-                    payload.len(),
-                    is_fin,
-                );
-
-                // Write directly to disk
                 file.write_all(&payload[..])?;
                 total_bytes += payload.len();
 
@@ -133,15 +110,11 @@ async fn run_server() -> yawc::Result<()> {
         log::info!("[Server] Sending {} fragments", total_chunks);
 
         // Send fragments one by one using the high-level API
-        let mut offset = 0;
-        let mut chunk_index = 0;
+        for (i, chunk) in large_text.as_bytes().chunks(fragment_size).enumerate() {
+            let chunk = chunk.to_vec();
 
-        while offset < large_text.len() {
-            let end = std::cmp::min(offset + fragment_size, large_text.len());
-            let chunk = large_text.as_bytes()[offset..end].to_vec();
-
-            let is_first = chunk_index == 0;
-            let is_last = end >= large_text.len();
+            let is_first = i == 0;
+            let is_last = i == total_chunks - 1;
 
             let frame = if is_first {
                 Frame::text(chunk).with_fin(is_last)
@@ -155,9 +128,6 @@ async fn run_server() -> yawc::Result<()> {
 
             // Simulate network delay
             tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-            offset = end;
-            chunk_index += 1;
         }
 
         log::info!("[Server] All fragments sent");

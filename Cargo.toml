@@ -19,11 +19,7 @@ readme = "README.md"
 rust-version = "1.82.0"
 autobenches = false
 
-# [profile.release]
-# debug = true
-
 # Package build settings
-exclude = ["/.github/*", "/examples/*", "/tests/*", "/.gitignore"]
 include = ["/src/**/*", "/Cargo.toml", "/README.md", "/LICENSE"]
 
 # Documentation settings
@@ -59,65 +55,34 @@ http2 = ["hyper/http2", "dep:h2"]
 [[example]]
 name = "axum"
 required-features = ["axum"]
-test = false
 
 [[example]]
 name = "http2_client"
 required-features = ["http2"]
-test = false
 
 [[example]]
 name = "http2_server"
 required-features = ["http2"]
-test = false
 
 [[example]]
 name = "axum_proxy"
-path = "examples/axum_proxy/main.rs"
 required-features = ["axum", "reqwest"]
-test = false
 
 [[example]]
 name = "client_smol"
-path = "examples/client_smol.rs"
 required-features = ["smol"]
-test = false
 
 [[example]]
 name = "echo_server_smol"
-path = "examples/echo_server_smol.rs"
 required-features = ["smol"]
-test = false
-
-[[example]]
-name = "autobahn_client"
-test = false
 
 [[example]]
 name = "autobahn_server"
 required-features = ["axum"]
-test = false
-
-[[example]]
-name = "client"
-test = false
-
-[[example]]
-name = "custom_dns"
-test = false
 
 [[example]]
 name = "echo_server"
 required-features = ["axum"]
-test = false
-
-[[example]]
-name = "proxy"
-test = false
-
-[[example]]
-name = "socks5"
-test = false
 
 # ==============================================================================
 # Common dependencies (shared across all targets)
@@ -210,25 +175,20 @@ wasm-bindgen-test = "0.3"
 # Development dependencies (native only)
 # ==============================================================================
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-anyhow = "1"
 axum = "0.8"
 hyper = { version = "1.11", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
-log = "0.4"
 reqwest = { version = "0.13" }
 serde = { version = "1", features = ["derive"] }
 simple_logger = "5"
-# tokio = { version = "1", features = ["full", "tracing"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-webpki-roots = "1"
+tokio-util = { version = "0.7", features = ["compat"] }
 criterion = { version = "0.5", features = ["async_tokio"] }
-rand = "0.8"
 rustls = { version = "0.23", features = ["ring"] }
 futures-rustls = "0.26"
 rustls-native-certs = "0.8"
 rustls-pki-types = "1.0"
-smol = "2.0.2"
 
 [[bench]]
 name = "performance"

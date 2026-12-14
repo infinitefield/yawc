@@ -6,6 +6,7 @@ use clap::Args as ClapArgs;
 use http_body_util::Empty;
 use hyper::{
     body::Bytes,
+    client::conn::http1::SendRequest,
     header::{self, HeaderMap, HeaderName, HeaderValue},
     Request, StatusCode,
 };
@@ -153,14 +154,9 @@ impl Config {
                 args.auth.is_none() && !headers.contains_key(header::AUTHORIZATION),
                 "specify authentication either in the URL or headers/--auth"
             );
-            let auth = format!(
-                "{}:{}",
-                decode(args.url.username())?,
-                decode(args.url.password().unwrap_or(""))?
-            );
             headers.insert(
                 header::AUTHORIZATION,
-                HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(auth)))?,
+                HeaderValue::from_str(&basic_auth(&args.url)?)?,
             );
             let _ = args.url.set_username("");
             let _ = args.url.set_password(None);
@@ -226,13 +222,7 @@ impl Config {
                     HeaderValue::from_str(&self.args.subprotocols.join(", "))?,
                 );
             }
-            let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
-                .max_buf_size(32 * 1024)
-                .handshake(TokioIo::new(io))
-                .await?;
-            tokio::spawn(async move {
-                let _ = conn.with_upgrades().await;
-            });
+            let mut sender = http1(io).await?;
             let mut response = sender
                 .send_request(request.body(Empty::<Bytes>::new())?)
                 .await
@@ -381,23 +371,9 @@ impl Config {
                     .uri(&destination)
                     .header(header::HOST, &destination);
                 if !proxy.username().is_empty() || proxy.password().is_some() {
-                    let auth = format!(
-                        "{}:{}",
-                        decode(proxy.username())?,
-                        decode(proxy.password().unwrap_or(""))?
-                    );
-                    request = request.header(
-                        header::PROXY_AUTHORIZATION,
-                        format!("Basic {}", STANDARD.encode(auth)),
-                    );
+                    request = request.header(header::PROXY_AUTHORIZATION, basic_auth(proxy)?);
                 }
-                let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
-                    .max_buf_size(32 * 1024)
-                    .handshake(TokioIo::new(proxy_io))
-                    .await?;
-                tokio::spawn(async move {
-                    let _ = conn.with_upgrades().await;
-                });
+                let mut sender = http1(proxy_io).await?;
                 let mut response = sender
                     .send_request(request.body(Empty::<Bytes>::new())?)
                     .await
@@ -470,6 +446,26 @@ fn decode(value: &str) -> anyhow::Result<String> {
         .context("credentials are not UTF-8")?
         .into_owned())
 }
+/// The `Basic` credentials for the user and password in `url`.
+fn basic_auth(url: &Url) -> anyhow::Result<String> {
+    let auth = format!(
+        "{}:{}",
+        decode(url.username())?,
+        decode(url.password().unwrap_or(""))?
+    );
+    Ok(format!("Basic {}", STANDARD.encode(auth)))
+}
+/// Starts an HTTP/1.1 connection over `io` that can be upgraded.
+async fn http1(io: Stream) -> anyhow::Result<SendRequest<Empty<Bytes>>> {
+    let (sender, conn) = hyper::client::conn::http1::Builder::new()
+        .max_buf_size(32 * 1024)
+        .handshake(TokioIo::new(io))
+        .await?;
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    Ok(sender)
+}
 async fn first_address(address: &str) -> anyhow::Result<SocketAddr> {
     lookup_host(address)
         .await?
@@ -512,16 +508,13 @@ fn tls_connector(args: &Args, client_identity: bool) -> anyhow::Result<TlsConnec
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots);
-    let mut config = if client_identity {
-        if let (Some(cert), Some(key)) = (&args.cert, &args.key) {
+    let mut config = match (client_identity, &args.cert, &args.key) {
+        (true, Some(cert), Some(key)) => {
             let key = rustls_pemfile::private_key(&mut BufReader::new(File::open(key)?))?
                 .context("no unencrypted PEM private key found")?;
             builder.with_client_auth_cert(certificates(cert)?, key)?
-        } else {
-            builder.with_no_client_auth()
         }
-    } else {
-        builder.with_no_client_auth()
+        _ => builder.with_no_client_auth(),
     };
     if args.no_check {
         config
