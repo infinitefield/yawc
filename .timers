@@ -1,0 +1,5 @@
+# Every timer and sleep outside tests, with what it is for. Kept by `depgraph timers`.
+# path | function | call#n | kind | reason
+# kinds: poll, retry, debounce, deadline, outside, ui, pace, compat
+
+yawcc/src/session.rs | run | sleep_until#1 | deadline | bounds the --wait window and the 2s wait for the peer Close
