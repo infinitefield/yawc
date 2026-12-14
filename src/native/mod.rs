@@ -143,7 +143,6 @@ use std::{
     io, mem,
     net::{IpAddr, SocketAddr},
     pin::{pin, Pin},
-    str::FromStr,
     sync::Arc,
     task::{ready, Context, Poll, Waker},
     time::{Duration, Instant},
@@ -158,7 +157,7 @@ use futures_util::{
     Sink, SinkExt, Stream,
 };
 #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
-use tokio_rustls::rustls::{self, pki_types::TrustAnchor};
+use tokio_rustls::rustls;
 use tokio_util::codec::Framed;
 use url::{Host, Url};
 
@@ -527,34 +526,6 @@ impl FragmentLayer {
         }
     }
 
-    /// Fragments an outgoing frame if necessary and queues the fragments.
-    ///
-    /// Panics if the user tries to manually fragment while auto-fragmentation is enabled.
-    fn fragment_outgoing(&mut self, frame: Frame) {
-        // Check for invalid manual fragmentation with auto-fragmentation enabled
-        if !frame.is_fin() && self.fragment_size.is_some() {
-            panic!(
-                "Fragment the frames yourself or use `fragment_size`, but not both. Use Streaming"
-            );
-        }
-
-        let max_fragment_size = self.fragment_size.unwrap_or(usize::MAX);
-        self.outgoing_fragments
-            .extend(frame.into_fragments(max_fragment_size));
-    }
-
-    /// Returns the next queued outgoing fragment, if any.
-    #[inline(always)]
-    fn pop_outgoing_fragment(&mut self) -> Option<Frame> {
-        self.outgoing_fragments.pop_front()
-    }
-
-    /// Returns true if there are pending outgoing fragments.
-    #[inline(always)]
-    fn has_outgoing_fragments(&self) -> bool {
-        !self.outgoing_fragments.is_empty()
-    }
-
     fn remaining_read_capacity(&self) -> usize {
         let bytes_read = self
             .incoming_fragment
@@ -570,14 +541,6 @@ impl FragmentLayer {
     /// - `Ok(None)` if this is a fragment and we're still waiting for more
     /// - `Err` if there's a protocol violation or timeout
     fn assemble_incoming(&mut self, mut frame: Frame) -> Result<Option<Frame>> {
-        #[cfg(test)]
-        println!(
-            "<<Fragmentation<< OpCode={:?} fin={} len={}",
-            frame.opcode(),
-            frame.is_fin(),
-            frame.payload.len()
-        );
-
         match frame.opcode {
             OpCode::Text | OpCode::Binary => {
                 // Check for invalid fragmentation state
@@ -795,16 +758,16 @@ impl WebSocket<MaybeTlsStream<TcpStream>> {
         WebSocketBuilder::new(url)
     }
 
-    pub(crate) async fn connect_priv(mut opts: WsBuilderOpts) -> Result<TcpWebSocket> {
-        let options = opts.establish_options.take().unwrap_or_default();
-        let builder = opts
-            .http_builder
-            .take()
-            .unwrap_or_else(HttpRequest::builder);
+    pub(crate) async fn connect_priv(opts: WsBuilderOpts) -> Result<TcpWebSocket> {
+        let stream = connect_stream(&opts, HTTP1_ALPN).await?;
 
-        let stream = connect_stream(&opts, &options, HTTP1_ALPN).await?;
-
-        WebSocket::handshake_with_request(opts.url, stream, options, builder).await
+        WebSocket::handshake_with_request(
+            opts.url,
+            stream,
+            opts.establish_options,
+            opts.http_builder,
+        )
+        .await
     }
 }
 
@@ -1123,62 +1086,11 @@ impl WebSocket<HttpStream> {
     ) -> UpgradeResult {
         let request = request.borrow_mut();
 
-        // Only the opening line of the response depends on which handshake was used.
-        let builder = Self::handshake_response(request)?;
-
-        if request
-            .headers()
-            .get(header::SEC_WEBSOCKET_VERSION)
-            .map(|v| v.as_bytes())
-            != Some(b"13")
-        {
-            return Err(WebSocketError::InvalidSecWebsocketVersion);
-        }
-
+        let accept =
+            upgrade::accept_for(request.method(), request.extensions(), request.headers())?;
         let offers = WebSocketExtensions::offers(request.headers());
-        let extensions = WebSocketExtensions::agree(options.compression.as_ref(), &offers);
 
-        let builder = match extensions.as_ref() {
-            Some(offer) => builder.header(header::SEC_WEBSOCKET_EXTENSIONS, offer.to_string()),
-            None => builder,
-        };
-
-        let response = builder
-            .body(Empty::new())
-            .expect("bug: failed to build response");
-
-        let stream = UpgradeFut {
-            inner: hyper::upgrade::on(request),
-            negotiation: Some(Negotiation::new(extensions, &options, Role::Server)?),
-        };
-
-        Ok((response, stream))
-    }
-
-    /// Starts the handshake response for whichever handshake the request used.
-    ///
-    /// This is the whole difference between the two on the server: RFC 8441 answers `200`
-    /// and has no key to echo, RFC 6455 answers `101` and must echo one. What follows,
-    /// the version check and extension negotiation, is the same either way.
-    fn handshake_response<B>(request: &Request<B>) -> Result<hyper::http::response::Builder> {
-        #[cfg(feature = "http2")]
-        if http2::is_extended_connect(request.method(), request.extensions()) {
-            return Ok(Response::builder().status(StatusCode::OK));
-        }
-
-        let key = request
-            .headers()
-            .get(header::SEC_WEBSOCKET_KEY)
-            .ok_or(WebSocketError::MissingSecWebSocketKey)?;
-
-        Ok(Response::builder()
-            .status(StatusCode::SWITCHING_PROTOCOLS)
-            .header(header::CONNECTION, "upgrade")
-            .header(header::UPGRADE, "websocket")
-            .header(
-                header::SEC_WEBSOCKET_ACCEPT,
-                upgrade::sec_websocket_protocol(key.as_bytes()),
-            ))
+        upgrade::respond(accept, &offers, hyper::upgrade::on(request), &options)
     }
 }
 
@@ -1327,9 +1239,7 @@ where
         extensions: Option<&str>,
         options: Options,
     ) -> Result<Self> {
-        let extensions = extensions
-            .map(WebSocketExtensions::from_str)
-            .and_then(std::result::Result::ok);
+        let extensions = extensions.and_then(|extensions| extensions.parse().ok());
 
         let negotiation = Negotiation::new(extensions, &options, role)?;
         Ok(Self::new(role, io, Bytes::new(), negotiation))
@@ -1354,9 +1264,8 @@ where
     }
 
     fn on_frame(&mut self, frame: Frame) -> Result<Option<Frame>> {
-        let frame = match self.fragment_layer.assemble_incoming(frame)? {
-            Some(frame) => frame,
-            None => return Ok(None), // Still waiting for more fragments
+        let Some(frame) = self.fragment_layer.assemble_incoming(frame)? else {
+            return Ok(None); // Still waiting for more fragments
         };
 
         if frame.opcode == OpCode::Text && self.check_utf8 {
@@ -1381,11 +1290,7 @@ where
     type Item = Frame;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        match ready!(this.poll_next_frame(cx)) {
-            Ok(ok) => Poll::Ready(Some(ok)),
-            Err(_) => Poll::Ready(None),
-        }
+        self.get_mut().poll_next_frame(cx).map(Result::ok)
     }
 }
 
@@ -1406,10 +1311,16 @@ where
 
     fn start_send(self: Pin<&mut Self>, item: Frame) -> std::result::Result<(), Self::Error> {
         let this = self.get_mut();
-        if this.fragment_layer.fragment_size.is_none() {
+        let Some(fragment_size) = this.fragment_layer.fragment_size else {
             return this.streaming.start_send_unpin(item);
-        }
-        this.fragment_layer.fragment_outgoing(item);
+        };
+        assert!(
+            item.is_fin(),
+            "Fragment the frames yourself or use `fragment_size`, but not both. Use Streaming"
+        );
+        this.fragment_layer
+            .outgoing_fragments
+            .extend(item.into_fragments(fragment_size));
         Ok(())
     }
 
@@ -1437,9 +1348,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     fn poll_flush_fragments(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        while self.fragment_layer.has_outgoing_fragments() {
+        while !self.fragment_layer.outgoing_fragments.is_empty() {
             ready!(self.streaming.poll_ready_unpin(cx))?;
-            if let Some(fragment) = self.fragment_layer.pop_outgoing_fragment() {
+            if let Some(fragment) = self.fragment_layer.outgoing_fragments.pop_front() {
                 self.streaming.start_send_unpin(fragment)?;
             }
         }
@@ -1479,9 +1390,7 @@ fn verify_upgrade(
 
     if !headers
         .get(header::UPGRADE)
-        .and_then(|h| h.to_str().ok())
-        .map(|h| h.eq_ignore_ascii_case("websocket"))
-        .unwrap_or(false)
+        .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"websocket"))
     {
         return Err(WebSocketError::InvalidUpgradeHeader);
     }
@@ -1550,39 +1459,40 @@ fn generate_key() -> String {
 /// because an HTTP/2 WebSocket is one stream of a multiplexed connection and there is no
 /// socket to hand back. Both versions therefore produce the same type.
 #[cfg(feature = "http2")]
-async fn connect_versioned(mut opts: WsBuilderOpts) -> Result<HttpWebSocket> {
-    let options = opts.establish_options.take().unwrap_or_default();
-    let builder = opts
-        .http_builder
-        .take()
-        .unwrap_or_else(HttpRequest::builder);
-    let version = opts.version;
-
+async fn connect_versioned(opts: WsBuilderOpts) -> Result<HttpWebSocket> {
     // Over plaintext there is no ALPN to negotiate with, so HTTP/2 means prior knowledge.
-    let stream = connect_stream(&opts, &options, alpn_for(version)).await?;
+    let stream = connect_stream(&opts, alpn_for(opts.version)).await?;
+    let (url, options, builder) = (opts.url, opts.establish_options, opts.http_builder);
 
     // Whatever the caller asked for is what runs. There is nothing to negotiate: a peer
     // that speaks h2 usually still wants WebSockets over HTTP/1.1, so picking HTTP/2 on
     // the strength of ALPN alone would be wrong more often than right. That is why the
     // HTTP/2 handshake is opt-in and why it fails here rather than quietly downgrading.
-    match version {
-        HttpVersion::Http2 => http2::handshake(opts.url, stream, options, builder).await,
-        HttpVersion::Http1 => handshake_http1_upgraded(opts.url, stream, options, builder).await,
+    match opts.version {
+        HttpVersion::Http2 => http2::handshake(url, stream, options, builder).await,
+        // `handshake_with_request` recovers the original stream type so callers get their
+        // socket back. This path keeps hyper's upgraded stream instead, since it has to
+        // produce the same type whichever HTTP version was asked for.
+        HttpVersion::Http1 => {
+            let (upgraded, negotiated) = http1_upgrade(url, stream, options, builder).await?;
+
+            Ok(WebSocket::new(
+                Role::Client,
+                HttpStream::from(TokioIo::new(upgraded)),
+                Bytes::new(),
+                negotiated,
+            ))
+        }
     }
 }
 
-#[cfg_attr(not(feature = "http2"), allow(dead_code))]
 /// Opens the transport the handshake runs over.
 ///
 /// This is the whole of what the two client entry points share: a TCP connection, dialled
 /// through a SOCKS5 proxy when one is configured, wrapped in TLS for a `wss://` URL. The
 /// tunnel is transparent by then, so TLS is negotiated with the target either way and the
 /// proxy never sees inside it.
-async fn connect_stream(
-    opts: &WsBuilderOpts,
-    options: &Options,
-    alpn: &[&[u8]],
-) -> Result<MaybeTlsStream<TcpStream>> {
+async fn connect_stream(opts: &WsBuilderOpts, alpn: &[&[u8]]) -> Result<MaybeTlsStream<TcpStream>> {
     let secure = match opts.url.scheme() {
         "ws" => false,
         "wss" => true,
@@ -1610,7 +1520,7 @@ async fn connect_stream(
     };
 
     let tcp_stream = dial(opts).await?;
-    let _ = tcp_stream.set_nodelay(options.no_delay);
+    let _ = tcp_stream.set_nodelay(opts.establish_options.no_delay);
 
     #[cfg(feature = "tls")]
     if let Some(connector) = connector {
@@ -1629,26 +1539,20 @@ async fn connect_stream(
 /// Opens the TCP connection, either straight to the target or to a SOCKS5 proxy that is
 /// then asked to tunnel to it.
 async fn dial(opts: &WsBuilderOpts) -> Result<TcpStream> {
-    let Some(proxy) = opts.proxy.as_ref() else {
-        let local = opts.local_address;
-        let stream = match opts.tcp_address {
-            Some(address) => connect_tcp(local, address).await?,
-            None => {
-                let port = opts.url.port_or_known_default().expect("port");
-                match opts.url.host().expect("hostname") {
-                    Host::Domain(domain) => connect_tcp(local, (domain, port)).await?,
-                    Host::Ipv4(ip) => connect_tcp(local, SocketAddr::from((ip, port))).await?,
-                    Host::Ipv6(ip) => connect_tcp(local, SocketAddr::from((ip, port))).await?,
-                }
-            }
-        };
+    let local = opts.local_address;
+    if let Some(proxy) = opts.proxy.as_ref() {
+        return proxy.connect_from(&opts.url, opts.tcp_address, local).await;
+    }
+    if let Some(address) = opts.tcp_address {
+        return Ok(connect_tcp(local, address).await?);
+    }
 
-        return Ok(stream);
-    };
-
-    proxy
-        .connect_from(&opts.url, opts.tcp_address, opts.local_address)
-        .await
+    let port = opts.url.port_or_known_default().expect("port");
+    Ok(match opts.url.host().expect("hostname") {
+        Host::Domain(domain) => connect_tcp(local, (domain, port)).await?,
+        Host::Ipv4(ip) => connect_tcp(local, (ip, port)).await?,
+        Host::Ipv6(ip) => connect_tcp(local, (ip, port)).await?,
+    })
 }
 
 /// Opens a TCP connection to `target`, from a socket bound to `local_address` when one is set.
@@ -1687,31 +1591,6 @@ async fn connect_tcp(
     Err(error)
 }
 
-/// Runs the HTTP/1.1 handshake but keeps hyper's upgraded stream instead of downcasting.
-///
-/// [`WebSocket::handshake_with_request`] recovers the original stream type so callers get
-/// their socket back. The version-selecting path cannot do that, since it has to produce
-/// the same type whichever HTTP version the handshake settles on.
-#[cfg(feature = "http2")]
-async fn handshake_http1_upgraded<S>(
-    url: Url,
-    io: S,
-    options: Options,
-    builder: HttpRequestBuilder,
-) -> Result<HttpWebSocket>
-where
-    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-{
-    let (upgraded, negotiated) = http1_upgrade(url, io, options, builder).await?;
-
-    Ok(WebSocket::new(
-        Role::Client,
-        HttpStream::from(TokioIo::new(upgraded)),
-        Bytes::new(),
-        negotiated,
-    ))
-}
-
 /// Returns the ALPN protocols to offer for a given HTTP version preference.
 #[cfg(feature = "http2")]
 fn alpn_for(version: HttpVersion) -> &'static [&'static [u8]] {
@@ -1724,25 +1603,18 @@ fn alpn_for(version: HttpVersion) -> &'static [&'static [u8]] {
 /// Creates a TLS connector offering the given ALPN protocols.
 #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 fn tls_connector_with_alpn(alpn_protocols: &[&[u8]]) -> TlsConnector {
-    let mut root_cert_store = rustls::RootCertStore::empty();
-    root_cert_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().map(|ta| TrustAnchor {
-        subject: ta.subject.clone(),
-        subject_public_key_info: ta.subject_public_key_info.clone(),
-        name_constraints: ta.name_constraints.clone(),
-    }));
+    let root_cert_store =
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
     let maybe_provider = rustls::crypto::CryptoProvider::get_default().cloned();
 
     let provider = maybe_provider.unwrap_or_else(|| {
         // Use ring as default if both are enabled, user can override with custom connector
-        #[cfg(all(feature = "rustls-ring", not(feature = "rustls-aws-lc-rs")))]
+        #[cfg(feature = "rustls-ring")]
         return Arc::new(rustls::crypto::ring::default_provider());
 
-        #[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-ring")))]
+        #[cfg(not(feature = "rustls-ring"))]
         return Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-
-        #[cfg(all(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
-        return Arc::new(rustls::crypto::ring::default_provider());
     });
 
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
@@ -1834,54 +1706,13 @@ mod tests {
     use super::*;
     use futures_util::SinkExt;
     use std::net::{Ipv4Addr, Ipv6Addr};
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+    use tokio::io::DuplexStream;
     use tokio::net::TcpListener;
 
-    /// A mock duplex stream that wraps tokio's DuplexStream for testing.
-    struct MockStream {
-        inner: DuplexStream,
-    }
-
-    impl MockStream {
-        /// Creates a pair of connected mock streams.
-        fn pair(buffer_size: usize) -> (Self, Self) {
-            let (a, b) = tokio::io::duplex(buffer_size);
-            (Self { inner: a }, Self { inner: b })
-        }
-    }
-
-    impl AsyncRead for MockStream {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.inner).poll_read(cx, buf)
-        }
-    }
-
-    impl AsyncWrite for MockStream {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.inner).poll_write(cx, buf)
-        }
-
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.inner).poll_flush(cx)
-        }
-
-        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.inner).poll_shutdown(cx)
-        }
-    }
-
     /// Helper function to create a WebSocket pair for testing.
-    fn create_websocket_pair(buffer_size: usize) -> (WebSocket<MockStream>, WebSocket<MockStream>) {
+    fn create_websocket_pair(
+        buffer_size: usize,
+    ) -> (WebSocket<DuplexStream>, WebSocket<DuplexStream>) {
         create_websocket_pair_with_config(buffer_size, None, None)
     }
 
@@ -1889,8 +1720,8 @@ mod tests {
         buffer_size: usize,
         fragment_size: Option<usize>,
         compression_level: Option<CompressionLevel>,
-    ) -> (WebSocket<MockStream>, WebSocket<MockStream>) {
-        let (client_stream, server_stream) = MockStream::pair(buffer_size);
+    ) -> (WebSocket<DuplexStream>, WebSocket<DuplexStream>) {
+        let (client_stream, server_stream) = tokio::io::duplex(buffer_size);
 
         let extensions = compression_level.map(|_level| WebSocketExtensions::default());
 
@@ -2177,7 +2008,7 @@ mod tests {
         ] {
             let options = Options::default().with_utf8();
             let negotiation = |role| Negotiation::new(None, &options, role).expect("negotiation");
-            let (client_stream, server_stream) = MockStream::pair(1024);
+            let (client_stream, server_stream) = tokio::io::duplex(1024);
             let mut server = WebSocket::new(
                 Role::Server,
                 server_stream,
@@ -2207,7 +2038,7 @@ mod tests {
         use tokio::io::AsyncReadExt;
 
         let options = Options::default();
-        let (mut client_stream, server_stream) = MockStream::pair(1024);
+        let (mut client_stream, server_stream) = tokio::io::duplex(1024);
         // A continuation frame with no message to continue.
         let mut server = WebSocket::new(
             Role::Server,
@@ -2234,7 +2065,7 @@ mod tests {
         use tokio::io::AsyncReadExt;
 
         let options = Options::default();
-        let (mut client_stream, server_stream) = MockStream::pair(64);
+        let (mut client_stream, server_stream) = tokio::io::duplex(64);
         // A continuation frame with no message to continue.
         let mut server = WebSocket::new(
             Role::Server,
@@ -2376,30 +2207,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_client_sends_masked_frames() {
-        let (mut client, mut _server) = create_websocket_pair(1024);
-
-        // Create a frame and send it through the client
-        let frame = Frame::text("test");
-        client.send(frame).await.expect("Failed to send");
-
-        // The frame should be automatically masked by the client encoder
-        // We can't directly verify this without inspecting the wire format,
-        // but the test verifies the codec path works correctly
-    }
-
-    #[tokio::test]
-    async fn test_server_sends_unmasked_frames() {
-        let (mut _client, mut server) = create_websocket_pair(1024);
-
-        // Server frames should not be masked
-        let frame = Frame::text("test");
-        server.send(frame).await.expect("Failed to send");
-
-        // Similar to above - verifies the codec path
-    }
-
-    #[tokio::test]
     async fn test_close_code_variants() {
         let (mut client, mut server) = create_websocket_pair(1024);
 
@@ -2444,24 +2251,8 @@ mod tests {
     #[tokio::test]
     async fn test_automatic_fragmentation_large_messages() {
         // Create WebSocket pair with fragment_size set to 100 bytes
-        let (client_stream, server_stream) = MockStream::pair(8192);
-
-        let options = Options::default().with_max_fragment_size(100);
-        let negotiation = |role| Negotiation::new(None, &options, role).expect("negotiation");
-
-        let mut client_ws = WebSocket::new(
-            Role::Client,
-            client_stream,
-            Bytes::new(),
-            negotiation(Role::Client),
-        );
-
-        let mut server_ws = WebSocket::new(
-            Role::Server,
-            server_stream,
-            Bytes::new(),
-            negotiation(Role::Server),
-        );
+        let (mut client_ws, mut server_ws) =
+            create_websocket_pair_with_config(8192, Some(100), None);
 
         // Send a large message (300 bytes) from client
         let large_payload = vec![b'A'; 300];
@@ -2479,24 +2270,8 @@ mod tests {
     #[tokio::test]
     async fn test_automatic_fragmentation_small_messages() {
         // Create WebSocket pair with fragment_size set to 100 bytes
-        let (client_stream, server_stream) = MockStream::pair(8192);
-
-        let options = Options::default().with_max_fragment_size(100);
-        let negotiation = |role| Negotiation::new(None, &options, role).expect("negotiation");
-
-        let mut client_ws = WebSocket::new(
-            Role::Client,
-            client_stream,
-            Bytes::new(),
-            negotiation(Role::Client),
-        );
-
-        let mut server_ws = WebSocket::new(
-            Role::Server,
-            server_stream,
-            Bytes::new(),
-            negotiation(Role::Server),
-        );
+        let (mut client_ws, mut server_ws) =
+            create_websocket_pair_with_config(8192, Some(100), None);
 
         // Send a small message (50 bytes) from client
         let small_payload = vec![b'B'; 50];
@@ -2514,24 +2289,7 @@ mod tests {
     #[tokio::test]
     async fn test_no_fragmentation_when_not_configured() {
         // Create WebSocket pair WITHOUT fragment_size
-        let (client_stream, server_stream) = MockStream::pair(8192);
-
-        let options = Options::default();
-        let negotiation = |role| Negotiation::new(None, &options, role).expect("negotiation");
-
-        let mut client_ws = WebSocket::new(
-            Role::Client,
-            client_stream,
-            Bytes::new(),
-            negotiation(Role::Client),
-        );
-
-        let mut server_ws = WebSocket::new(
-            Role::Server,
-            server_stream,
-            Bytes::new(),
-            negotiation(Role::Server),
-        );
+        let (mut client_ws, mut server_ws) = create_websocket_pair(8192);
 
         // Send a large message (1000 bytes) without fragmentation config
         let large_payload = vec![b'C'; 1000];
@@ -2641,13 +2399,6 @@ mod tests {
         // Create a large payload with repetitive data (compresses well)
         let payload: Vec<u8> = (0..PAYLOAD_SIZE).map(|i| (i % 256) as u8).collect();
 
-        // Manually fragment the payload and send as separate frames
-        let total_fragments = PAYLOAD_SIZE.div_ceil(FRAGMENT_SIZE);
-        println!(
-            "Sending {} bytes in {} fragments of {} bytes each",
-            PAYLOAD_SIZE, total_fragments, FRAGMENT_SIZE
-        );
-
         // Spawn server task to receive the message concurrently
         let server_task = tokio::spawn(async move {
             server
@@ -2656,42 +2407,21 @@ mod tests {
                 .expect("Failed to receive large payload")
         });
 
-        // Send all fragments from client
-        let mut offset = 0;
-        let mut fragment_num = 0;
-
-        while offset < PAYLOAD_SIZE {
-            let end = std::cmp::min(offset + FRAGMENT_SIZE, PAYLOAD_SIZE);
-            let chunk = payload[offset..end].to_vec();
-            let is_final = end == PAYLOAD_SIZE;
-
+        // Manually fragment the payload: a Binary frame, then Continuation frames, with
+        // the FIN bit only on the last one.
+        let total_fragments = PAYLOAD_SIZE.div_ceil(FRAGMENT_SIZE);
+        for (fragment_num, chunk) in payload.chunks(FRAGMENT_SIZE).enumerate() {
             let mut frame = if fragment_num == 0 {
-                // First frame: use Binary opcode
-                Frame::binary(chunk)
+                Frame::binary(chunk.to_vec())
             } else {
-                // Continuation frames
-                Frame::continuation(chunk)
+                Frame::continuation(chunk.to_vec())
             };
-
-            // Set FIN bit only on the last fragment
-            frame.set_fin(is_final);
-
-            println!(
-                "Sending fragment {}/{}: {} bytes, OpCode={:?} FIN={}",
-                fragment_num + 1,
-                total_fragments,
-                frame.payload().len(),
-                frame.opcode(),
-                is_final
-            );
+            frame.set_fin(fragment_num + 1 == total_fragments);
 
             client
                 .send(frame)
                 .await
                 .unwrap_or_else(|_| panic!("Failed to send fragment {}", fragment_num + 1));
-
-            offset = end;
-            fragment_num += 1;
         }
 
         // Wait for server to receive the complete message
@@ -2702,11 +2432,6 @@ mod tests {
         assert!(received_frame.is_fin());
         assert_eq!(received_frame.payload().len(), PAYLOAD_SIZE);
         assert_eq!(received_frame.payload().as_ref(), &payload[..]);
-
-        println!(
-            "Successfully sent {} manual fragments, compressed, decompressed, and reassembled {} bytes",
-            total_fragments, PAYLOAD_SIZE
-        );
     }
 
     #[tokio::test]
@@ -2806,7 +2531,7 @@ mod tests {
             let negotiation =
                 Negotiation::new(Some(extensions), &options, Role::Server).expect("negotiation");
 
-            let (mut raw_client, server_stream) = MockStream::pair(4096);
+            let (mut raw_client, server_stream) = tokio::io::duplex(4096);
             let mut server = WebSocket::new(Role::Server, server_stream, Bytes::new(), negotiation);
 
             // Compress the way the reporter's client does: finish the deflate stream
@@ -2865,8 +2590,9 @@ mod tests {
     ///
     /// RFC 6455, Section 4.1: a client must fail the connection when the response
     /// indicates an extension that was not present in its handshake.
-    #[tokio::test]
-    async fn test_unoffered_compression_fails_handshake() {
+    /// Answers one opening handshake with a `101` carrying `headers` beside the upgrade
+    /// and accept headers, then holds the connection open. Returns the client's end.
+    fn serve_upgrade(headers: &'static str) -> DuplexStream {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (client_io, mut peer) = tokio::io::duplex(4096);
@@ -2890,15 +2616,24 @@ mod tests {
             let handshake = format!(
                 "HTTP/1.1 101 Switching Protocols\r\n\
                  upgrade: websocket\r\n\
-                 connection: upgrade\r\n\
                  sec-websocket-accept: {accept}\r\n\
-                 sec-websocket-extensions: permessage-deflate\r\n\
+                 {headers}\
                  \r\n"
             );
             let _ = peer.write_all(handshake.as_bytes()).await;
-            // Hold the connection open so the failure comes from the negotiation.
+            // Hold the connection open so the outcome comes from the handshake alone.
             std::future::pending::<()>().await;
         });
+
+        client_io
+    }
+
+    #[tokio::test]
+    async fn test_unoffered_compression_fails_handshake() {
+        let client_io = serve_upgrade(
+            "connection: upgrade\r\n\
+             sec-websocket-extensions: permessage-deflate\r\n",
+        );
 
         // Compression is not enabled on this side.
         let options = Options::default();
@@ -2917,40 +2652,9 @@ mod tests {
     /// `Upgrade` token, so a server or proxy may list other options beside it.
     #[tokio::test]
     async fn test_connection_header_listing_other_options_completes_handshake() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let (client_io, mut peer) = tokio::io::duplex(4096);
-        tokio::spawn(async move {
-            let mut request = Vec::new();
-            let mut byte = [0u8; 1];
-            while !request.ends_with(b"\r\n\r\n") {
-                match peer.read(&mut byte).await {
-                    Ok(0) | Err(_) => return,
-                    Ok(_) => request.push(byte[0]),
-                }
-            }
-
-            let request = String::from_utf8_lossy(&request);
-            let key = request
-                .lines()
-                .find_map(|line| line.strip_prefix("sec-websocket-key: "))
-                .expect("client sent a key");
-            let accept = super::upgrade::sec_websocket_protocol(key.as_bytes());
-
-            let handshake = format!(
-                "HTTP/1.1 101 Switching Protocols\r\n\
-                 upgrade: websocket\r\n\
-                 connection: keep-alive, Upgrade\r\n\
-                 sec-websocket-accept: {accept}\r\n\
-                 \r\n"
-            );
-            let _ = peer.write_all(handshake.as_bytes()).await;
-            std::future::pending::<()>().await;
-        });
-
         WebSocket::handshake(
             "ws://localhost/".parse().expect("url"),
-            client_io,
+            serve_upgrade("connection: keep-alive, Upgrade\r\n"),
             Options::default(),
         )
         .await
