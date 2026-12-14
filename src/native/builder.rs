@@ -82,13 +82,21 @@ pub(crate) struct WsBuilderOpts {
     #[cfg(feature = "tls")]
     pub(super) connector: Option<TlsConnector>,
     pub(super) proxy: Option<Proxy>,
-    pub(super) establish_options: Option<Options>,
-    pub(super) http_builder: Option<HttpRequestBuilder>,
+    pub(super) establish_options: Options,
+    pub(super) http_builder: HttpRequestBuilder,
     #[cfg(feature = "http2")]
     pub(super) version: HttpVersion,
 }
 
 impl<S> WebSocketBuilder<S> {
+    /// The options, which stay with the builder until it is first polled.
+    fn opts_mut(&mut self) -> &mut WsBuilderOpts {
+        let Some(opts) = &mut self.opts else {
+            unreachable!()
+        };
+        opts
+    }
+
     /// Creates a new WebSocketBuilder with the specified URL.
     ///
     /// Initializes a builder with default settings that can be customized
@@ -105,8 +113,8 @@ impl<S> WebSocketBuilder<S> {
                 #[cfg(feature = "tls")]
                 connector: None,
                 proxy: None,
-                establish_options: None,
-                http_builder: None,
+                establish_options: Options::default(),
+                http_builder: HttpRequest::builder(),
                 #[cfg(feature = "http2")]
                 version: HttpVersion::Http1,
             }),
@@ -130,10 +138,7 @@ impl<S> WebSocketBuilder<S> {
     #[cfg(feature = "tls")]
     #[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
     pub fn with_connector(mut self, connector: TlsConnector) -> Self {
-        let Some(opts) = &mut self.opts else {
-            unreachable!()
-        };
-        opts.connector = Some(connector);
+        self.opts_mut().connector = Some(connector);
         self
     }
 
@@ -150,10 +155,7 @@ impl<S> WebSocketBuilder<S> {
     /// # Returns
     /// The builder for method chaining
     pub fn with_tcp_address(mut self, address: SocketAddr) -> Self {
-        let Some(opts) = &mut self.opts else {
-            unreachable!()
-        };
-        opts.tcp_address = Some(address);
+        self.opts_mut().tcp_address = Some(address);
         self
     }
 
@@ -169,10 +171,7 @@ impl<S> WebSocketBuilder<S> {
     /// # Returns
     /// The builder for method chaining
     pub fn with_local_address(mut self, address: IpAddr) -> Self {
-        let Some(opts) = &mut self.opts else {
-            unreachable!()
-        };
-        opts.local_address = Some(address);
+        self.opts_mut().local_address = Some(address);
         self
     }
 
@@ -202,10 +201,7 @@ impl<S> WebSocketBuilder<S> {
     /// }
     /// ```
     pub fn with_proxy(mut self, proxy: Proxy) -> Self {
-        let Some(opts) = &mut self.opts else {
-            unreachable!()
-        };
-        opts.proxy = Some(proxy);
+        self.opts_mut().proxy = Some(proxy);
         self
     }
 
@@ -220,10 +216,7 @@ impl<S> WebSocketBuilder<S> {
     /// # Returns
     /// The builder for method chaining
     pub fn with_options(mut self, options: Options) -> Self {
-        let Some(opts) = &mut self.opts else {
-            unreachable!()
-        };
-        opts.establish_options = Some(options);
+        self.opts_mut().establish_options = options;
         self
     }
 
@@ -255,10 +248,7 @@ impl<S> WebSocketBuilder<S> {
     /// }
     /// ```
     pub fn with_request(mut self, builder: HttpRequestBuilder) -> Self {
-        let Some(opts) = &mut self.opts else {
-            unreachable!()
-        };
-        opts.http_builder = Some(builder);
+        self.opts_mut().http_builder = builder;
         self
     }
 }
@@ -292,13 +282,10 @@ impl WebSocketBuilder {
     /// ```
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http_version(mut self, version: HttpVersion) -> WebSocketBuilder<super::HttpStream> {
-        let Some(mut opts) = self.opts.take() else {
-            unreachable!()
-        };
-        opts.version = version;
+        self.opts_mut().version = version;
 
         WebSocketBuilder {
-            opts: Some(opts),
+            opts: self.opts,
             future: None,
         }
     }
