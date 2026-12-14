@@ -100,6 +100,16 @@ pub struct Options {
     /// Default: `None` (8 KiB)
     pub write_buffer_capacity: Option<usize>,
 
+    /// Largest message whose grown buffers the connection keeps for reuse.
+    ///
+    /// The read, fragment assembly, deflate output and write buffers each keep up to
+    /// this much instead of giving it back after a large message, so large messages
+    /// handled one at a time stop allocating. Below 1 KiB it does not change deflate
+    /// output, which already keeps that much.
+    ///
+    /// Default: `None` (buffers give back what a large message grew them to)
+    pub retained_buffer_limit: Option<usize>,
+
     /// Compression settings for the WebSocket connection.
     ///
     /// Compression is based on the Deflate algorithm, with additional configuration available
@@ -617,6 +627,23 @@ impl Options {
         compression.compression_threshold = bytes;
         Self {
             compression: Some(compression),
+            ..self
+        }
+    }
+
+    /// Sets [`Options::retained_buffer_limit`].
+    ///
+    /// # Example
+    /// ```
+    /// use yawc::Options;
+    ///
+    /// let options = Options::default()
+    ///     .with_balanced_compression()
+    ///     .with_retained_buffer_limit(256 * 1024);
+    /// ```
+    pub fn with_retained_buffer_limit(self, bytes: usize) -> Self {
+        Self {
+            retained_buffer_limit: Some(bytes),
             ..self
         }
     }

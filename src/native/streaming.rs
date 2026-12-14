@@ -171,8 +171,12 @@ pub struct Streaming<S> {
     compression_threshold: usize,
     // size the read buffer returns to after a larger frame
     read_buffer_capacity: usize,
+    // frames up to this size leave the read buffer as large as they made it
+    read_buffer_retained: usize,
     // size the write buffer returns to after it grew past the backpressure boundary
     write_buffer_capacity: usize,
+    // the write buffer keeps what it grows to up to this size
+    write_buffer_retained: usize,
     // the write buffer grew past its usual size and is replaced once flushed
     write_buffer_grown: bool,
 }
@@ -217,6 +221,8 @@ where
             read_buffer_capacity: negotiated
                 .read_buffer_capacity
                 .unwrap_or(DEFAULT_BUFFER_CAPACITY),
+            read_buffer_retained: negotiated.retained_buffer_limit.unwrap_or(0),
+            write_buffer_retained: negotiated.retained_buffer_limit.unwrap_or(0),
             write_buffer_capacity: negotiated
                 .write_buffer_capacity
                 .unwrap_or(DEFAULT_BUFFER_CAPACITY),
@@ -315,9 +321,13 @@ where
     ///
     /// The frame's payload shares the buffer's allocation, so the buffer keeps all of
     /// it until replaced. Bytes of the next frame already read are kept, unless there
-    /// are more than fit, in which case the next frame shrinks it instead.
+    /// are more than fit, in which case the next frame shrinks it instead. A frame within
+    /// [`Options::retained_buffer_limit`] leaves the buffer as it is.
     fn release_read_buffer(&mut self, frame_len: usize) {
         let capacity = self.read_buffer_capacity;
+        if frame_len <= self.read_buffer_retained {
+            return;
+        }
         let buffer = self.stream.read_buffer_mut();
         if frame_len > capacity && buffer.len() <= capacity {
             set_capacity(buffer, capacity);
@@ -532,10 +542,11 @@ where
         this.write_half.start_send(&mut this.stream, item)?;
 
         // Frames up to the backpressure boundary collect in the buffer between
-        // flushes, so only growth past both limits is given back.
+        // flushes, so only growth past those limits is given back.
         let usual = this
             .write_buffer_capacity
-            .max(this.stream.backpressure_boundary());
+            .max(this.stream.backpressure_boundary())
+            .max(this.write_buffer_retained);
         if this.stream.write_buffer().len() > usual {
             this.write_buffer_grown = true;
         }

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`Options::with_retained_buffer_limit(size)`**: the read, fragment assembly,
+  deflate output and write buffers keep their allocation for messages up to
+  `size`, so large messages handled one at a time stop allocating. Default
+  `None` keeps the previous behavior.
+
 ### Fixed
 
 - A connection sends a Close frame before failing on a message that breaks the
