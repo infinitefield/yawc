@@ -124,19 +124,16 @@ impl fmt::Debug for DeflatePool {
     }
 }
 
-/// The queue index for a window size. `None` means the default of 15 bits.
-#[cfg(feature = "zlib")]
+/// The queue index for a window size. `None` means the default of 15 bits, and
+/// without `zlib` there is only one queue.
 fn slot(window_bits: Option<u8>) -> usize {
-    let bits = window_bits.map_or(*WINDOW_BITS.end(), |bits| {
-        bits.clamp(*WINDOW_BITS.start(), *WINDOW_BITS.end())
-    });
+    if !cfg!(feature = "zlib") {
+        return 0;
+    }
+    let bits = window_bits
+        .unwrap_or(*WINDOW_BITS.end())
+        .clamp(*WINDOW_BITS.start(), *WINDOW_BITS.end());
     usize::from(bits - WINDOW_BITS.start())
-}
-
-/// The queue index for a window size. Without `zlib` there is only one.
-#[cfg(not(feature = "zlib"))]
-fn slot(_window_bits: Option<u8>) -> usize {
-    0
 }
 
 #[cfg(test)]
@@ -264,9 +261,9 @@ mod tests {
     #[test]
     fn state_built_with_another_level_is_not_reused() {
         let pool = DeflatePool::new(4);
-        pool.put_deflate(None, Deflate::new(CompressionLevel::best()));
+        pool.put_deflate(None, Deflate::new(CompressionLevel::best(), None));
         assert!(pool.take_deflate(CompressionLevel::fast(), None).is_none());
-        pool.put_deflate(None, Deflate::new(CompressionLevel::fast()));
+        pool.put_deflate(None, Deflate::new(CompressionLevel::fast(), None));
         assert!(pool.take_deflate(CompressionLevel::fast(), None).is_some());
     }
 
