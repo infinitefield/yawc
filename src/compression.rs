@@ -590,11 +590,8 @@ fn inflate_error(err: DecompressError) -> io::Error {
 /// The output buffer a compressor or decompressor starts with.
 const OUTPUT_CAPACITY: usize = 1024;
 
-/// Takes the finished output. Output up to `retained` bytes is split off, so the buffer
-/// reclaims its allocation once the caller drops the message. Larger output takes the
-/// whole buffer, since a split would leave the buffer holding that allocation for as
-/// long as the state lives. `retained` is [`OUTPUT_CAPACITY`] unless the connection set
-/// [`crate::Options::retained_buffer_limit`].
+/// Splits off output up to `retained` bytes, so the buffer reuses its allocation;
+/// larger output takes the whole buffer with it.
 fn take_output(output: &mut BytesMut, retained: usize) -> Bytes {
     if output.len() > retained {
         mem::take(output).freeze()

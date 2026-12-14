@@ -629,10 +629,7 @@ impl FragmentLayer {
                     // Assemble complete message
                     frame.opcode = fragment.opcode;
                     frame.is_compressed = fragment.is_compressed;
-                    // A message over the retained limit takes the whole buffer, so
-                    // its allocation leaves with it and the buffer starts over.
-                    // Within the limit it is split off instead: the buffer keeps
-                    // the allocation and reuses it once the message is dropped.
+                    // Within the retained limit, split so the buffer keeps its allocation.
                     frame.payload = if self.incoming_buffer.len() > self.retained {
                         mem::take(&mut self.incoming_buffer).freeze()
                     } else {

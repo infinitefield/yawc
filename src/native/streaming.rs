@@ -321,9 +321,8 @@ where
     ///
     /// The frame's payload shares the buffer's allocation, so the buffer keeps all of
     /// it until replaced. Bytes of the next frame already read are kept, unless there
-    /// are more than fit, in which case the next frame shrinks it instead. A frame up to
-    /// [`Options::retained_buffer_limit`] keeps the buffer, which reclaims the allocation
-    /// once the frame is dropped.
+    /// are more than fit, in which case the next frame shrinks it instead. A frame within
+    /// [`Options::retained_buffer_limit`] leaves the buffer as it is.
     fn release_read_buffer(&mut self, frame_len: usize) {
         let capacity = self.read_buffer_capacity;
         if frame_len <= self.read_buffer_retained {
