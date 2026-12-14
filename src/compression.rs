@@ -1,7 +1,7 @@
 use std::{io, mem};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use flate2::{CompressError, DecompressError, FlushCompress, FlushDecompress, Status};
+use flate2::{FlushCompress, FlushDecompress, Status};
 
 use nom::{
     bytes::complete::{tag, take_while1},
@@ -13,7 +13,6 @@ use nom::{
 
 use crate::{CompressionLevel, DeflateOptions, Role, WebSocketError};
 
-#[cfg(not(target_arch = "wasm32"))]
 mod offer;
 mod pool;
 
@@ -48,15 +47,11 @@ impl WebSocketExtensions {
     /// proceeds without extensions rather than failing. Both client handshake paths,
     /// HTTP/1.1 and HTTP/2, read the server's answer this way. A server reads the client's
     /// offers with [`WebSocketExtensions::offers`] instead, which takes every offer.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn from_headers(headers: &hyper::HeaderMap) -> Option<Self> {
-        use std::str::FromStr;
-
         headers
             .get(hyper::header::SEC_WEBSOCKET_EXTENSIONS)
             .and_then(|value| value.to_str().ok())
-            .map(Self::from_str)
-            .and_then(std::result::Result::ok)
+            .and_then(|value| value.parse().ok())
     }
 
     /// Resolves what a server should answer with, given the client's offers, most
@@ -71,7 +66,6 @@ impl WebSocketExtensions {
     /// keeping to that limit (RFC 7692, Section 7.1.2.1). zlib's raw deflate has no 8-bit
     /// window and the default backend always uses the full 32 KiB one, so an offer asking
     /// for less than this side's compressor can do is declined.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn agree(server: Option<&DeflateOptions>, offers: &[Self]) -> Option<Self> {
         #[cfg(feature = "zlib")]
         let smallest_window = *WINDOW_BITS.start();
@@ -116,24 +110,17 @@ impl std::fmt::Display for WebSocketExtensions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{PERMESSAGE_DEFLATE}")?;
 
-        match self.server_max_window_bits {
-            Some(Some(bits)) if NEGOTIABLE_WINDOW_BITS.contains(&bits) => {
-                write!(f, "; server_max_window_bits={bits}")?;
+        for (name, bits) in [
+            ("server_max_window_bits", self.server_max_window_bits),
+            ("client_max_window_bits", self.client_max_window_bits),
+        ] {
+            match bits {
+                Some(Some(bits)) if NEGOTIABLE_WINDOW_BITS.contains(&bits) => {
+                    write!(f, "; {name}={bits}")?;
+                }
+                Some(_) => write!(f, "; {name}")?,
+                None => {}
             }
-            Some(_) => {
-                write!(f, "; server_max_window_bits")?;
-            }
-            None => {}
-        }
-
-        match self.client_max_window_bits {
-            Some(Some(bits)) if NEGOTIABLE_WINDOW_BITS.contains(&bits) => {
-                write!(f, "; client_max_window_bits={bits}")?;
-            }
-            Some(_) => {
-                write!(f, "; client_max_window_bits")?;
-            }
-            None => {}
         }
 
         if self.server_no_context_takeover {
@@ -154,50 +141,24 @@ impl WebSocketExtensions {
     /// to set parameters for `client_no_context_takeover`, `server_no_context_takeover`,
     /// `server_max_window_bits`, and `client_max_window_bits`. It will ignore unrecognized
     /// keys.
-    ///
-    /// # Parameters
-    /// - `input`: The extension string to parse.
-    ///
-    /// # Returns
-    /// - `Ok(Self)`: A configured `WebSocketExtensions` instance if parsing is successful.
-    /// - `Err(nom::Err)`: An error if parsing fails due to an unexpected format.
     fn parse(input: &str) -> Result<Self, nom::Err<nom::error::Error<&str>>> {
         let mut this = Self::default();
-        let (remaining, _) = tag(PERMESSAGE_DEFLATE)(input)?;
-        this.parse_extensions(remaining)?;
-        Ok(this)
-    }
+        let (mut input, _) = tag(PERMESSAGE_DEFLATE)(input)?;
 
-    /// Parses individual permessage-deflate extension parameters from the input string.
-    ///
-    /// This method iterates through extension parameters in the format of
-    /// `key=value` pairs (e.g., `server_max_window_bits=15`). Keys are mapped to
-    /// corresponding settings within `WebSocketExtensions`.
-    ///
-    /// # Parameters
-    /// - `input`: The remaining portion of the extension string after the initial `PERMESSAGE_DEFLATE` tag.
-    ///
-    /// # Returns
-    /// - `Ok(())`: If parsing is successful and parameters are set accordingly.
-    /// - `Err(nom::Err)`: If parsing fails due to an invalid format.
-    fn parse_extensions<'a>(
-        &mut self,
-        mut input: &'a str,
-    ) -> Result<(), nom::Err<nom::error::Error<&'a str>>> {
         while !input.is_empty() {
             let (remaining, (key, value)) = Self::parse_extension(input)?;
             match key {
                 "client_no_context_takeover" => {
-                    self.client_no_context_takeover = true;
+                    this.client_no_context_takeover = true;
                 }
                 "server_no_context_takeover" => {
-                    self.server_no_context_takeover = true;
+                    this.server_no_context_takeover = true;
                 }
                 "server_max_window_bits" => {
-                    self.server_max_window_bits = Some(value.and_then(|v| v.parse().ok()));
+                    this.server_max_window_bits = Some(value.and_then(|v| v.parse().ok()));
                 }
                 "client_max_window_bits" => {
-                    self.client_max_window_bits = Some(value.and_then(|v| v.parse().ok()));
+                    this.client_max_window_bits = Some(value.and_then(|v| v.parse().ok()));
                 }
                 _ => {}
             }
@@ -205,7 +166,7 @@ impl WebSocketExtensions {
             input = remaining;
         }
 
-        Ok(())
+        Ok(this)
     }
 
     /// Parses a single extension parameter from the input string.
@@ -213,13 +174,6 @@ impl WebSocketExtensions {
     /// This method identifies key-value pairs in the form `key=value` and returns both
     /// the key and an optional value if it exists. The method handles spaces around
     /// both the semicolon separator and equals sign.
-    ///
-    /// # Parameters
-    /// - `input`: A string containing a single extension parameter, prefixed with a semicolon (`;`).
-    ///
-    /// # Returns
-    /// - `IResult<&str, (&str, Option<&str>)>`: The remaining input after the parsed key-value pair,
-    ///   along with a tuple of the key and optional value.
     fn parse_extension(input: &str) -> IResult<&str, (&str, Option<&str>)> {
         // ; server_no_context_takeover
         let mut parser = preceded(
@@ -248,14 +202,6 @@ impl WebSocketExtensions {
 ///
 /// This implementation of `FromStr` for `WebSocketExtensions` enables parsing directly from
 /// a header string to configure compression settings for WebSocket connections.
-///
-/// # Parameters
-/// - `input`: The string from the `Sec-WebSocket-Extensions` header containing the extension options.
-///
-/// # Returns
-/// - `Ok(WebSocketExtensions)`: A configured `WebSocketExtensions` instance if parsing succeeds.
-/// - `Err(String)`: An error message if parsing fails.
-///
 impl std::str::FromStr for WebSocketExtensions {
     type Err = String;
 
@@ -263,17 +209,18 @@ impl std::str::FromStr for WebSocketExtensions {
         Self::parse(input).map_err(|err| err.to_string())
     }
 }
+
 /// Deflate settings for one direction of a connection.
 ///
 /// Which of the negotiated `client_*`/`server_*` values end up here depends on the role,
 /// and that mapping is applied once in [`CompressionConfig::resolve`], so nothing
 /// downstream has to reason about it again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct HalfConfig {
+struct HalfConfig {
     /// Reset the dictionary after every message.
-    pub(crate) no_context_takeover: bool,
+    no_context_takeover: bool,
     /// LZ77 window size, already clamped to the range deflate accepts.
-    pub(crate) window_bits: Option<u8>,
+    window_bits: Option<u8>,
 }
 
 /// The window sizes deflate accepts. Peers may negotiate values outside this range, and
@@ -405,7 +352,7 @@ pub struct Compressor {
 
 impl Compressor {
     /// Creates a compressor for one direction of a connection.
-    pub(crate) fn new(level: CompressionLevel, config: HalfConfig) -> Self {
+    fn new(level: CompressionLevel, config: HalfConfig) -> Self {
         Self {
             deflate: None,
             level,
@@ -422,20 +369,10 @@ impl Compressor {
     /// - `flush`: Whether to flush the compressor (typically true for final frames).
     pub fn compress(&mut self, input: &[u8], flush: bool) -> io::Result<Bytes> {
         let deflate = self.deflate.get_or_insert_with(|| {
-            let pooled = self
-                .pool
+            self.pool
                 .as_ref()
-                .and_then(|pool| pool.take_deflate(self.level, self.config.window_bits));
-            if let Some(deflate) = pooled {
-                return deflate;
-            }
-            match self.config.window_bits {
-                #[cfg(feature = "zlib")]
-                Some(window_bits) => Deflate::new_with_window_bits(self.level, window_bits),
-                #[cfg(not(feature = "zlib"))]
-                Some(_) => Deflate::new(self.level),
-                None => Deflate::new(self.level),
-            }
+                .and_then(|pool| pool.take_deflate(self.level, self.config.window_bits))
+                .unwrap_or_else(|| Deflate::new(self.level, self.config.window_bits))
         });
         deflate.retained_output = self.retained_output;
         let res = deflate.compress(input, flush);
@@ -469,21 +406,20 @@ struct Deflate {
 
 impl Deflate {
     /// Creates a new `Deflate` compressor with the specified compression level.
-    fn new(level: CompressionLevel) -> Self {
+    ///
+    /// Only the `zlib` backends take a window size; the default backend always uses
+    /// 15 bits.
+    fn new(level: CompressionLevel, window_bits: Option<u8>) -> Self {
+        let compress = match window_bits {
+            #[cfg(feature = "zlib")]
+            Some(window_bits) => flate2::Compress::new_with_window_bits(level, false, window_bits),
+            #[cfg(not(feature = "zlib"))]
+            Some(_) => flate2::Compress::new(level, false),
+            None => flate2::Compress::new(level, false),
+        };
         Self {
             output: BytesMut::with_capacity(OUTPUT_CAPACITY),
-            compress: flate2::Compress::new(level, false),
-            level,
-            retained_output: OUTPUT_CAPACITY,
-        }
-    }
-
-    /// Creates a new `Deflate` compressor with a specific compression level and window size for LZ77.
-    #[cfg(feature = "zlib")]
-    fn new_with_window_bits(level: CompressionLevel, window_bits: u8) -> Self {
-        Self {
-            output: BytesMut::with_capacity(OUTPUT_CAPACITY),
-            compress: flate2::Compress::new_with_window_bits(level, false, window_bits),
+            compress,
             level,
             retained_output: OUTPUT_CAPACITY,
         }
@@ -529,10 +465,9 @@ impl Deflate {
 
         match status {
             Ok(Status::Ok) => Ok(consumed),
-            Ok(Status::StreamEnd | Status::BufError) | Err(..) => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "corrupt deflate stream",
-            )),
+            Ok(Status::StreamEnd | Status::BufError) | Err(..) => {
+                Err(invalid_input("corrupt deflate stream"))
+            }
         }
     }
 
@@ -547,7 +482,7 @@ impl Deflate {
 
             let status = compressor
                 .compress(&[], dst, FlushCompress::Sync)
-                .map_err(deflate_error)?;
+                .map_err(|err| invalid_input(format!("Compression error: {err}")))?;
 
             let written = (compressor.total_out() - before_out) as usize;
             unsafe { output.advance_mut(written) };
@@ -572,19 +507,8 @@ impl Deflate {
     }
 }
 
-/// ignore the mapping input and print out a specific error.
-fn deflate_error(err: CompressError) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("Compression error: {err}"),
-    )
-}
-
-fn inflate_error(err: DecompressError) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("Decompression error: {err}"),
-    )
+fn invalid_input(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
 /// The output buffer a compressor or decompressor starts with.
@@ -639,7 +563,7 @@ pub struct Decompressor {
 
 impl Decompressor {
     /// Creates a decompressor for one direction of a connection.
-    pub(crate) fn new(config: HalfConfig) -> Self {
+    fn new(config: HalfConfig) -> Self {
         Self {
             inflate: None,
             config,
@@ -661,20 +585,10 @@ impl Decompressor {
         max_output_size: usize,
     ) -> crate::Result<Bytes> {
         let inflate = self.inflate.get_or_insert_with(|| {
-            let pooled = self
-                .pool
+            self.pool
                 .as_ref()
-                .and_then(|pool| pool.take_inflate(self.config.window_bits));
-            if let Some(inflate) = pooled {
-                return inflate;
-            }
-            match self.config.window_bits {
-                #[cfg(feature = "zlib")]
-                Some(window_bits) => Inflate::new_with_window_bits(window_bits),
-                #[cfg(not(feature = "zlib"))]
-                Some(_) => Inflate::default(),
-                None => Inflate::default(),
-            }
+                .and_then(|pool| pool.take_inflate(self.config.window_bits))
+                .unwrap_or_else(|| Inflate::new(self.config.window_bits))
         });
         inflate.retained_output = self.retained_output;
         let res = inflate.decompress(input, stream_end, max_output_size);
@@ -711,34 +625,22 @@ struct Inflate {
     retained_output: usize,
 }
 
-impl Default for Inflate {
-    /// Creates a new `Inflate` instance with a default buffer size and decompressor.
-    fn default() -> Self {
-        Self {
-            output: BytesMut::with_capacity(OUTPUT_CAPACITY),
-            decompress: flate2::Decompress::new(false),
-            stream_ended: false,
-            retained_output: OUTPUT_CAPACITY,
-        }
-    }
-}
-
 impl Inflate {
-    /// Creates a new `Inflate` instance with a specific LZ77 window size for decompression.
+    /// Creates a new `Inflate` instance.
     ///
-    /// Available only when compiled with the `zlib` feature, this allows finer control over decompression by specifying the
-    /// `window_bits` for the LZ77 sliding window.
-    ///
-    /// # Parameters
-    /// - `window_bits`: The window size for LZ77, in bits.
-    ///
-    /// # Returns
-    /// A `Inflate` instance configured with the specified window size.
-    #[cfg(feature = "zlib")]
-    fn new_with_window_bits(window_bits: u8) -> Self {
+    /// Only the `zlib` backends take a window size; the default backend always uses
+    /// 15 bits.
+    fn new(window_bits: Option<u8>) -> Self {
+        let decompress = match window_bits {
+            #[cfg(feature = "zlib")]
+            Some(window_bits) => flate2::Decompress::new_with_window_bits(false, window_bits),
+            #[cfg(not(feature = "zlib"))]
+            Some(_) => flate2::Decompress::new(false),
+            None => flate2::Decompress::new(false),
+        };
         Self {
             output: BytesMut::with_capacity(OUTPUT_CAPACITY),
-            decompress: flate2::Decompress::new_with_window_bits(false, window_bits),
+            decompress,
             stream_ended: false,
             retained_output: OUTPUT_CAPACITY,
         }
@@ -775,8 +677,7 @@ impl Inflate {
             // The stream is unusable once the peer sent a final block, so start fresh.
             // Such a peer is effectively running with no context takeover.
             if self.stream_ended {
-                self.decompress.reset(false);
-                self.stream_ended = false;
+                self.reset();
             }
 
             Ok(out)
@@ -818,23 +719,13 @@ impl Inflate {
                     break;
                 }
                 Ok(Status::Ok | Status::BufError) => {}
-                Err(..) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "corrupt deflate stream",
-                    )
-                    .into())
-                }
+                Err(..) => return Err(invalid_input("corrupt deflate stream").into()),
             }
 
             // Guard against any other state where the inflater makes no progress:
             // without this the loop would spin on the CPU until the process is killed.
             if consumed == 0 && read == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "deflate stream made no progress",
-                )
-                .into());
+                return Err(invalid_input("deflate stream made no progress").into());
             }
         }
 
@@ -855,7 +746,7 @@ impl Inflate {
             let before_out = decompressor.total_out();
             decompressor
                 .decompress(&[], dst, flush)
-                .map_err(inflate_error)?;
+                .map_err(|err| invalid_input(format!("Decompression error: {err}")))?;
 
             let written = (decompressor.total_out() - before_out) as usize;
             if written == 0 && flush == FlushDecompress::None {
@@ -871,6 +762,9 @@ impl Inflate {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
+    use bytes::Bytes;
     use flate2::Compression;
 
     use crate::compression::{
@@ -880,30 +774,131 @@ mod tests {
 
     use super::WebSocketExtensions;
 
-    #[test]
-    fn test_parse_extensions() {
-        use std::str::FromStr;
-        let compression = WebSocketExtensions::from_str("permessage-deflate; client_no_context_takeover; server_max_window_bits=7; client_max_window_bits=2; server_no_context_takeover").unwrap();
-        assert!(compression.client_no_context_takeover);
-        assert!(compression.server_no_context_takeover);
-        assert_eq!(compression.server_max_window_bits, Some(Some(7)));
-        assert_eq!(compression.client_max_window_bits, Some(Some(2)));
+    const NO_CONTEXT: HalfConfig = HalfConfig {
+        no_context_takeover: true,
+        window_bits: None,
+    };
+
+    const CSV_ROW: &str = "timestamp,user_id,action,data,more_data,even_more_data,field1,field2,field3,field4,field5,field6,field7,field8,field9,field10";
+
+    /// Sends each message through one compressor and decompressor pair.
+    fn round_trip(config: HalfConfig, messages: &[&[u8]]) {
+        let mut compressor = Compressor::new(Compression::default(), config);
+        let mut decompressor = Decompressor::new(config);
+
+        for (i, message) in messages.iter().enumerate() {
+            let compressed = compressor.compress(message, true).unwrap();
+            assert!(!compressed.is_empty(), "message {i}");
+            let decompressed = decompressor
+                .decompress(&compressed, true, usize::MAX)
+                .unwrap();
+            assert_eq!(decompressed.as_ref(), *message, "message {i}");
+        }
+    }
+
+    /// Sends `fragments` as one message, flushing on the last, and returns what each
+    /// fragment decompressed to.
+    fn round_trip_fragments(
+        compressor: &mut Compressor,
+        decompressor: &mut Decompressor,
+        fragments: &[&[u8]],
+    ) -> Vec<Bytes> {
+        let mut outputs = Vec::new();
+        for (i, fragment) in fragments.iter().enumerate() {
+            let is_final = i + 1 == fragments.len();
+            let compressed = compressor.compress(fragment, is_final).unwrap();
+            let decompressed = decompressor
+                .decompress(&compressed, is_final, usize::MAX)
+                .unwrap();
+            outputs.push(decompressed);
+        }
+        assert_eq!(outputs.concat(), fragments.concat());
+        outputs
+    }
+
+    /// Ends the deflate stream with a final block (BFINAL=1).
+    fn finished(mut encoder: flate2::Compress, data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 256];
+        encoder
+            .compress(data, &mut out, flate2::FlushCompress::Finish)
+            .expect("compression failed");
+        out.truncate(encoder.total_out() as usize);
+        out
     }
 
     #[test]
-    fn test_parse_extensions_client_max_window_bits_no_value() {
-        use std::str::FromStr;
-        let compression =
-            WebSocketExtensions::from_str("permessage-deflate; client_max_window_bits").unwrap();
-        assert_eq!(compression.client_max_window_bits, Some(None));
-        assert!(!compression.client_no_context_takeover);
-        assert!(!compression.server_no_context_takeover);
-        assert_eq!(compression.server_max_window_bits, None);
+    fn test_parse_extensions() {
+        // Input, then the server and client window bits, then the server and client
+        // no-context-takeover flags.
+        let cases = [
+            (
+                "permessage-deflate; client_no_context_takeover; server_max_window_bits=7; client_max_window_bits=2; server_no_context_takeover",
+                Some(Some(7)),
+                Some(Some(2)),
+                true,
+                true,
+            ),
+            (
+                "permessage-deflate; client_max_window_bits",
+                None,
+                Some(None),
+                false,
+                false,
+            ),
+            (
+                "permessage-deflate; server_max_window_bits=",
+                Some(None),
+                None,
+                false,
+                false,
+            ),
+            (
+                "permessage-deflate ; server_no_context_takeover",
+                None,
+                None,
+                true,
+                false,
+            ),
+            (
+                "permessage-deflate  ; server_no_context_takeover  ;    server_max_window_bits  =    12",
+                Some(Some(12)),
+                None,
+                true,
+                false,
+            ),
+            (
+                "permessage-deflate    ;     client_no_context_takeover    ;    server_max_window_bits    =    10",
+                Some(Some(10)),
+                None,
+                false,
+                true,
+            ),
+            (
+                "permessage-deflate;client_no_context_takeover ;server_max_window_bits=10; client_max_window_bits = 15",
+                Some(Some(10)),
+                Some(Some(15)),
+                false,
+                true,
+            ),
+        ];
+
+        for (input, server_bits, client_bits, server_no_context, client_no_context) in cases {
+            let extensions = WebSocketExtensions::from_str(input).unwrap();
+            assert_eq!(extensions.server_max_window_bits, server_bits, "{input}");
+            assert_eq!(extensions.client_max_window_bits, client_bits, "{input}");
+            assert_eq!(
+                extensions.server_no_context_takeover, server_no_context,
+                "{input}"
+            );
+            assert_eq!(
+                extensions.client_no_context_takeover, client_no_context,
+                "{input}"
+            );
+        }
     }
 
     #[test]
     fn test_parse_extensions_fail() {
-        use std::str::FromStr;
         let res = WebSocketExtensions::from_str("foo, bar; baz=1");
         assert!(res.is_err());
         let res = WebSocketExtensions::from_str(
@@ -930,100 +925,23 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "zlib")]
+    /// Without `zlib` the window size is ignored, so every case runs in both builds.
     #[test]
-    fn test_deflate_with_window_bits() {
-        let deflate = Deflate::new_with_window_bits(Compression::default(), 15);
+    fn test_initial_output_capacity() {
+        let deflate = Deflate::new(Compression::default(), Some(15));
         assert_eq!(deflate.output.capacity(), 1024);
-    }
-
-    #[test]
-    fn test_compress_no_context() {
-        let mut deflate = Deflate::new(Compression::default());
-        let data = b"test data";
-        let compressed = deflate.compress(data, true).expect("Compression failed");
-        deflate.reset();
-        assert!(!compressed.is_empty());
-    }
-
-    #[test]
-    fn test_compress_with_context() {
-        let mut deflate = Deflate::new(Compression::default());
-        let data = b"test data";
-        let compressed = deflate.compress(data, true).expect("Compression failed");
-        assert!(!compressed.is_empty());
-    }
-
-    #[test]
-    fn test_inflate_default() {
-        let inflate = Inflate::default();
-        assert_eq!(inflate.output.capacity(), 1024);
-    }
-
-    #[cfg(feature = "zlib")]
-    #[test]
-    fn test_inflate_with_window_bits() {
-        let inflate = Inflate::new_with_window_bits(15);
-        assert_eq!(inflate.output.capacity(), 1024);
-    }
-
-    #[test]
-    fn test_parse_sec_websocket_extensions_with_spaces() {
-        use std::str::FromStr;
-        let extensions =
-            WebSocketExtensions::from_str("permessage-deflate ; server_no_context_takeover")
-                .unwrap();
-        assert!(extensions.server_no_context_takeover);
-        assert!(!extensions.client_no_context_takeover);
-        assert_eq!(extensions.server_max_window_bits, None);
-        assert_eq!(extensions.client_max_window_bits, None);
-    }
-
-    #[test]
-    fn test_parse_extensions_with_extra_spaces() {
-        use std::str::FromStr;
-        let extensions = WebSocketExtensions::from_str(
-            "permessage-deflate  ; server_no_context_takeover  ;    server_max_window_bits  =    12",
-        )
-        .unwrap();
-        assert!(extensions.server_no_context_takeover);
-        assert!(!extensions.client_no_context_takeover);
-        assert_eq!(extensions.server_max_window_bits, Some(Some(12)));
-        assert_eq!(extensions.client_max_window_bits, None);
-    }
-
-    #[test]
-    fn test_parser_robustness_with_unusual_spacing() {
-        use std::str::FromStr;
-        // Test with excessive spaces around semicolons and equals signs
-        let extensions = WebSocketExtensions::from_str(
-            "permessage-deflate    ;     client_no_context_takeover    ;    server_max_window_bits    =    10",
-        )
-        .unwrap();
-        assert!(extensions.client_no_context_takeover);
-        assert_eq!(extensions.server_max_window_bits, Some(Some(10)));
-    }
-
-    #[test]
-    fn test_parser_with_mixed_spacing() {
-        use std::str::FromStr;
-        // Test with inconsistent spacing
-        let extensions = WebSocketExtensions::from_str(
-            "permessage-deflate;client_no_context_takeover ;server_max_window_bits=10; client_max_window_bits = 15",
-        )
-        .unwrap();
-        assert!(extensions.client_no_context_takeover);
-        assert_eq!(extensions.server_max_window_bits, Some(Some(10)));
-        assert_eq!(extensions.client_max_window_bits, Some(Some(15)));
+        assert_eq!(Inflate::new(None).output.capacity(), 1024);
+        assert_eq!(Inflate::new(Some(15)).output.capacity(), 1024);
     }
 
     #[test]
     fn test_decompress_with_context() {
-        let mut deflate = Deflate::new(Compression::default());
+        let mut deflate = Deflate::new(Compression::default(), None);
         let data = b"test data";
         let compressed = deflate.compress(data, true).expect("Compression failed");
+        assert!(!compressed.is_empty());
 
-        let mut inflate = Inflate::default();
+        let mut inflate = Inflate::new(None);
         let decompressed = inflate
             .decompress(&compressed, true, usize::MAX)
             .expect("Decompression failed");
@@ -1032,12 +950,13 @@ mod tests {
 
     #[test]
     fn test_decompress_no_context() {
-        let mut deflate = Deflate::new(Compression::default());
+        let mut deflate = Deflate::new(Compression::default(), None);
         let data = b"test data";
         let compressed = deflate.compress(data, true).expect("Compression failed");
         deflate.reset();
+        assert!(!compressed.is_empty());
 
-        let mut inflate = Inflate::default();
+        let mut inflate = Inflate::new(None);
         let decompressed = inflate
             .decompress(&compressed, true, usize::MAX)
             .expect("Decompression failed");
@@ -1045,204 +964,39 @@ mod tests {
     }
 
     #[test]
-    fn test_compressor_no_context_takeover() {
-        let mut compressor = Compressor::new(
-            Compression::default(),
-            HalfConfig {
-                no_context_takeover: true,
-                window_bits: None,
-            },
-        );
-        let data = b"sample data";
-        let compressed = compressor.compress(data, true).expect("Compression failed");
-        assert!(!compressed.is_empty());
-    }
-
-    #[test]
     fn test_decompressor_no_context_takeover() {
-        let mut compressor = Compressor::new(
-            Compression::default(),
-            HalfConfig {
-                no_context_takeover: true,
-                window_bits: None,
-            },
-        );
-        let data = b"sample data";
-        let compressed = compressor.compress(data, true).expect("Compression failed");
-
-        let mut decompressor = Decompressor::new(HalfConfig {
-            no_context_takeover: true,
-            window_bits: None,
-        });
-        let decompressed = decompressor
-            .decompress(&compressed, true, usize::MAX)
-            .expect("Decompression failed");
-        assert_eq!(decompressed.as_ref(), &data[..]);
+        round_trip(NO_CONTEXT, &[b"sample data"]);
     }
 
     #[test]
     fn test_large_data_compression_and_decompression() {
         let large_data = vec![1u8; 1024 * 1024]; // 1 MB of data
-        let mut compressor = Compressor::new(Compression::default(), HalfConfig::default());
-        let compressed = compressor
-            .compress(&large_data, true)
-            .expect("Compression failed");
-
-        let mut decompressor = Decompressor::new(HalfConfig::default());
-        let decompressed = decompressor
-            .decompress(&compressed, true, usize::MAX)
-            .expect("Decompression failed");
-
-        assert_eq!(&decompressed[..], &large_data[..]);
+        round_trip(HalfConfig::default(), &[&large_data]);
     }
 
-    #[test]
-    fn test_extensions_parsing_with_missing_values() {
-        use std::str::FromStr;
-        let extensions =
-            WebSocketExtensions::from_str("permessage-deflate; server_max_window_bits=").unwrap();
-        assert_eq!(extensions.server_max_window_bits, Some(None));
-    }
-
+    /// GitHub issue #7: compression failed after 2-5 messages with long repeated data.
     #[test]
     fn test_multiple_large_messages_compression_issue_reproduction() {
-        // This test reproduces the issue from GitHub issue #7
-        // where compression fails after 2-5 messages with long repeated data
-
-        let csv_like_data = "timestamp,user_id,action,data,more_data,even_more_data,field1,field2,field3,field4,field5,field6,field7,field8,field9,field10"
-            .repeat(100); // Create a long repeated string similar to CSV data
-
-        let mut compressor = Compressor::new(Compression::default(), HalfConfig::default());
-        let mut decompressor = Decompressor::new(HalfConfig::default());
-
-        // Test multiple sequential compressions and decompressions
-        for i in 1..=10 {
-            println!("Processing message {i}");
-
-            // Compress the data
-            let compressed = compressor
-                .compress(csv_like_data.as_bytes(), true)
-                .unwrap_or_else(|_| panic!("Compression failed on message {i}"));
-
-            println!(
-                "Message {}: Original size: {}, Compressed size: {}",
-                i,
-                csv_like_data.len(),
-                compressed.len()
-            );
-
-            // Decompress the data
-            let decompressed = decompressor
-                .decompress(&compressed, true, usize::MAX)
-                .unwrap_or_else(|_| panic!("Decompression failed on message {i}"));
-
-            let decompressed_data = decompressed;
-            assert_eq!(
-                &decompressed_data[..],
-                csv_like_data.as_bytes(),
-                "Decompressed data doesn't match original on message {i}"
-            );
-
-            // If the issue reproduces, we should see errors after a few messages
-            if i >= 2 {
-                println!("Successfully processed {i} messages without compression errors");
-            }
-        }
-    }
-
-    fn compress_repetitive_csv_msg(n: usize) {
-        // Test the same scenario but with no context takeover to compare
-        let csv_like_data = "timestamp,user_id,action,data,more_data,even_more_data,field1,field2,field3,field4,field5,field6,field7,field8,field9,field10"
-        .repeat(n);
-
-        let mut compressor = Compressor::new(
-            Compression::default(),
-            HalfConfig {
-                no_context_takeover: true,
-                window_bits: None,
-            },
-        );
-        let mut decompressor = Decompressor::new(HalfConfig {
-            no_context_takeover: true,
-            window_bits: None,
-        });
-
-        for i in 1..=10 {
-            println!("Processing no-context message {i}");
-
-            let compressed = compressor
-                .compress(csv_like_data.as_bytes(), true)
-                .unwrap_or_else(|_| panic!("No-context compression failed on message {i}"));
-
-            let decompressed = decompressor
-                .decompress(&compressed, true, usize::MAX)
-                .unwrap_or_else(|_| panic!("No-context decompression failed on message {i}"));
-
-            let decompressed_data = decompressed;
-            assert_eq!(
-                std::str::from_utf8(&decompressed_data[..]).unwrap(),
-                csv_like_data,
-                "No-context decompressed data doesn't match original on message {i}"
-            );
-        }
+        let data = CSV_ROW.repeat(100);
+        round_trip(HalfConfig::default(), &[data.as_bytes(); 10]);
     }
 
     #[test]
     fn test_no_context_takeover_multiple_messages() {
-        compress_repetitive_csv_msg(100);
+        let data = CSV_ROW.repeat(100);
+        round_trip(NO_CONTEXT, &[data.as_bytes(); 10]);
     }
 
     #[test]
     fn test_no_context_takeover_multiple_messages_large() {
-        compress_repetitive_csv_msg(100_000);
+        let data = CSV_ROW.repeat(100_000);
+        round_trip(NO_CONTEXT, &[data.as_bytes(); 10]);
     }
 
     #[test]
     fn test_detailed_compression_with_suffix_inspection() {
-        // Test compression with detailed inspection of the compressed data
-        // to understand how the suffix is being handled
-
-        let csv_like_data = "timestamp,user_id,action,data,more_data,even_more_data,field1,field2,field3,field4,field5,field6,field7,field8,field9,field10"
-            .repeat(50);
-
-        let mut compressor = Compressor::new(Compression::default(), HalfConfig::default());
-        let mut decompressor = Decompressor::new(HalfConfig::default());
-
-        for i in 1..=5 {
-            println!("=== Processing detailed message {i} ===");
-
-            let compressed = compressor
-                .compress(csv_like_data.as_bytes(), true)
-                .unwrap_or_else(|_| panic!("Compression failed on message {i}"));
-
-            println!("Message {}: Compressed size: {}", i, compressed.len());
-
-            // Inspect the end of the compressed data
-            let end_bytes = if compressed.len() >= 8 {
-                &compressed[compressed.len() - 8..]
-            } else {
-                &compressed[..]
-            };
-            println!("Message {i}: End bytes: {end_bytes:02x?}");
-
-            // Check if it ends with the deflate suffix
-            let ends_with_suffix = compressed.ends_with(&[0x0, 0x0, 0xff, 0xff]);
-            println!("Message {i}: Ends with suffix: {ends_with_suffix}");
-
-            // Decompress the data
-            let decompressed = decompressor
-                .decompress(&compressed, true, usize::MAX)
-                .unwrap_or_else(|_| panic!("Decompression failed on message {i}"));
-
-            let decompressed_data = decompressed;
-            assert_eq!(
-                &decompressed_data[..],
-                csv_like_data.as_bytes(),
-                "Decompressed data doesn't match original on message {i}"
-            );
-
-            println!("Message {i}: Successfully decompressed");
-        }
+        let data = CSV_ROW.repeat(50);
+        round_trip(HalfConfig::default(), &[data.as_bytes(); 5]);
     }
 
     #[test]
@@ -1252,169 +1006,39 @@ mod tests {
         let data: Vec<u8> = (0..data_len)
             .map(|i| ((i.wrapping_mul(1234567).wrapping_add(987654321)) % 256) as u8)
             .collect();
-
-        // Compress the data
-        let mut compressor = Compressor::new(Compression::default(), HalfConfig::default());
-        let compressed = compressor
-            .compress(&data, true)
-            .expect("Compression failed");
-
-        // Decompress the data
-        let mut decompressor = Decompressor::new(HalfConfig::default());
-        let decompressed = decompressor
-            .decompress(&compressed, true, usize::MAX)
-            .expect("Decompression failed");
-
-        // The decompression result should be Some(BytesMut) for a final frame
-        assert_eq!(
-            decompressed,
-            &data[..],
-            "Decompressed data does not match original"
-        );
+        round_trip(HalfConfig::default(), &[&data]);
     }
 
+    /// Same as the tests above, without the `Compressor` and `Decompressor` wrappers.
     #[test]
     fn test_raw_deflate_compression_sequence() {
-        // Test the raw deflate compression/decompression to see if we can reproduce the issue
-        // This bypasses the WebSocket-specific compression wrapper
-
-        let csv_like_data = "timestamp,user_id,action,data,more_data,even_more_data,field1,field2,field3,field4,field5,field6,field7,field8,field9,field10"
-            .repeat(50);
-
-        let mut deflate = Deflate::new(Compression::default());
-        let mut inflate = Inflate::default();
+        let data = CSV_ROW.repeat(50);
+        let mut deflate = Deflate::new(Compression::default(), None);
+        let mut inflate = Inflate::new(None);
 
         for i in 1..=5 {
-            println!("=== Raw deflate message {i} ===");
-
-            let compressed = deflate
-                .compress(csv_like_data.as_bytes(), true)
-                .unwrap_or_else(|_| panic!("Raw compression failed on message {i}"));
-
-            println!("Raw message {}: Compressed size: {}", i, compressed.len());
-
-            let decompressed = inflate
-                .decompress(&compressed, true, usize::MAX)
-                .unwrap_or_else(|_| panic!("Raw decompression failed on message {i}"));
-
-            let decompressed_data = decompressed;
-            assert_eq!(
-                &decompressed_data[..],
-                csv_like_data.as_bytes(),
-                "Raw decompressed data doesn't match original on message {i}"
-            );
-
-            println!("Raw message {i}: Successfully processed");
+            let compressed = deflate.compress(data.as_bytes(), true).unwrap();
+            let decompressed = inflate.decompress(&compressed, true, usize::MAX).unwrap();
+            assert_eq!(decompressed.as_ref(), data.as_bytes(), "message {i}");
         }
     }
 
+    /// The data pattern from GitHub issue #7, which failed after 2-5 messages.
     #[test]
     fn test_github_issue_7_exact_reproduction() {
-        // Test that exactly matches the pattern described in GitHub issue #7
-        // Using the exact data pattern from the issue
-
-        let data = "long repeated string of CSV-like data".repeat(500); // Make it very long
-
-        let mut compressor = Compressor::new(Compression::default(), HalfConfig::default());
-        let mut decompressor = Decompressor::new(HalfConfig::default());
-
-        // The issue mentions it happens after 2-5 messages, so let's test exactly that range
-        for i in 1..=7 {
-            println!("GitHub issue reproduction - message {i}");
-
-            let data_to_send = data.clone();
-
-            let compressed = compressor
-                .compress(data_to_send.as_bytes(), true)
-                .unwrap_or_else(|_| panic!("GitHub issue: Compression failed on message {i}"));
-
-            println!(
-                "GitHub issue message {}: Original: {}, Compressed: {}",
-                i,
-                data_to_send.len(),
-                compressed.len()
-            );
-
-            // Try to decompress - this is where the issue should manifest
-            let decompressed = decompressor.decompress(&compressed, true, usize::MAX);
-
-            match decompressed {
-                Ok(decompressed_data) => {
-                    assert_eq!(
-                        &decompressed_data[..],
-                        data_to_send.as_bytes(),
-                        "GitHub issue: Decompressed data doesn't match original on message {i}"
-                    );
-                    println!("GitHub issue message {i}: Successfully processed");
-                }
-                Err(e) => {
-                    println!("GitHub issue: REPRODUCED! Decompression error on message {i}: {e}");
-                    // This is what we expect to see if the issue reproduces
-                    if (2..=5).contains(&i) {
-                        println!("ERROR REPRODUCED: This matches the GitHub issue description!");
-                        panic!("Successfully reproduced GitHub issue #7 on message {i}: {e}");
-                    } else {
-                        panic!("Unexpected error on message {i}: {e}");
-                    }
-                }
-            }
-        }
-
-        // If we get here, the issue was not reproduced
-        println!("GitHub issue #7 was NOT reproduced - all messages processed successfully");
+        let data = "long repeated string of CSV-like data".repeat(500);
+        round_trip(HalfConfig::default(), &[data.as_bytes(); 7]);
     }
 
     #[test]
     fn test_extremely_repetitive_data() {
-        // Test with extremely repetitive data that should compress very well
-        // This might trigger edge cases in the compression algorithm
-
-        let repetitive_data = "A".repeat(10000); // Very repetitive data
-
-        let mut compressor = Compressor::new(Compression::default(), HalfConfig::default());
-        let mut decompressor = Decompressor::new(HalfConfig::default());
-
-        for i in 1..=8 {
-            println!("Repetitive data test - message {i}");
-
-            let compressed = compressor
-                .compress(repetitive_data.as_bytes(), true)
-                .map_err(|e| {
-                    println!("Repetitive data: Compression error on message {i}: {e}");
-                    e
-                })
-                .unwrap_or_else(|_| panic!("Repetitive data: Compression failed on message {i}"));
-
-            println!(
-                "Repetitive message {}: Original: {}, Compressed: {} (ratio: {:.2}%)",
-                i,
-                repetitive_data.len(),
-                compressed.len(),
-                (compressed.len() as f64 / repetitive_data.len() as f64) * 100.0
-            );
-
-            let decompressed = decompressor
-                .decompress(&compressed, true, usize::MAX)
-                .map_err(|e| {
-                    println!("Repetitive data: POTENTIAL ISSUE REPRODUCED! Decompression error on message {i}: {e}");
-                    e
-                })
-                .unwrap_or_else(|_| panic!("Repetitive data: Decompression failed on message {i}"));
-
-            let decompressed_data = decompressed;
-            assert_eq!(
-                &decompressed_data[..],
-                repetitive_data.as_bytes(),
-                "Repetitive data: Decompressed data doesn't match original on message {i}"
-            );
-
-            println!("Repetitive message {i}: Successfully processed");
-        }
+        let data = "A".repeat(10000);
+        round_trip(HalfConfig::default(), &[data.as_bytes(); 8]);
     }
 
+    /// Mixed data patterns, five messages of each over one connection.
     #[test]
     fn test_stress_compression_with_mixed_data() {
-        // Stress test with mixed data patterns that might trigger edge cases
         let patterns = [
             "A".repeat(1000),
             "AB".repeat(500),
@@ -1426,139 +1050,30 @@ mod tests {
                 .map(|b| b as char)
                 .collect::<String>(),
         ];
-
-        let mut compressor = Compressor::new(Compression::default(), HalfConfig::default());
-        let mut decompressor = Decompressor::new(HalfConfig::default());
-
-        for (pattern_idx, pattern) in patterns.iter().enumerate() {
-            for msg_idx in 1..=5 {
-                println!(
-                    "Stress test pattern {}, message {}",
-                    pattern_idx + 1,
-                    msg_idx
-                );
-
-                let compressed = compressor
-                    .compress(pattern.as_bytes(), true)
-                    .map_err(|e| {
-                        println!(
-                            "Stress test: Compression error on pattern {} message {}: {}",
-                            pattern_idx + 1,
-                            msg_idx,
-                            e
-                        );
-                        e
-                    })
-                    .unwrap_or_else(|_| {
-                        panic!(
-                            "Stress test: Compression failed on pattern {} message {}",
-                            pattern_idx + 1,
-                            msg_idx
-                        )
-                    });
-
-                let decompressed = decompressor
-                    .decompress(&compressed, true, usize::MAX)
-                    .map_err(|e| {
-                        println!("Stress test: POTENTIAL ISSUE! Decompression error on pattern {} message {}: {}",
-                                pattern_idx + 1, msg_idx, e);
-                        e
-                    })
-                    .unwrap_or_else(|_| panic!("Stress test: Decompression failed on pattern {} message {}",
-                                   pattern_idx + 1, msg_idx));
-
-                let decompressed_data = decompressed;
-                assert_eq!(
-                    &decompressed_data[..],
-                    pattern.as_bytes(),
-                    "Stress test: Data mismatch on pattern {} message {}",
-                    pattern_idx + 1,
-                    msg_idx
-                );
-            }
-        }
-
-        println!("Stress test completed successfully - no compression issues detected");
+        let messages: Vec<&[u8]> = patterns
+            .iter()
+            .flat_map(|pattern| [pattern.as_bytes(); 5])
+            .collect();
+        round_trip(HalfConfig::default(), &messages);
     }
 
+    /// A message split into frames of 500 bytes, flushed only on the final frame.
     #[test]
     fn test_fragmented_compressed_frames() {
-        // Test that fragmented frames (continuation frames) work correctly with compression
-        // In WebSocket, a message can be split into multiple frames:
-        // - First frame: FIN=0, contains partial data
-        // - Continuation frames: FIN=0, contain more partial data
-        // - Final frame: FIN=1, contains last part of data
-
         let test_data =
             "This is a test message that will be fragmented across multiple frames. ".repeat(100);
-        let chunk_size = 500; // Split into chunks of 500 bytes
+        let fragments: Vec<&[u8]> = test_data.as_bytes().chunks(500).collect();
 
         let mut compressor = Compressor::new(Compression::default(), HalfConfig::default());
         let mut decompressor = Decompressor::new(HalfConfig::default());
+        let outputs = round_trip_fragments(&mut compressor, &mut decompressor, &fragments);
 
-        let mut compressed_fragments = Vec::new();
-        let mut offset = 0;
-
-        // Compress each fragment
-        while offset < test_data.len() {
-            let end = std::cmp::min(offset + chunk_size, test_data.len());
-            let chunk = &test_data.as_bytes()[offset..end];
-            let is_final = end == test_data.len();
-
-            // Only flush on the final frame
-            let compressed = compressor
-                .compress(chunk, is_final)
-                .expect("Fragmented compression failed");
-
-            compressed_fragments.push((compressed, is_final));
-            offset = end;
-        }
-
-        println!(
-            "Created {} compressed fragments",
-            compressed_fragments.len()
-        );
-
-        // Decompress each fragment
-        let mut decompressed_data = Vec::new();
-        for (idx, (compressed_chunk, is_final)) in compressed_fragments.iter().enumerate() {
-            println!(
-                "Decompressing fragment {} (final: {}, size: {})",
-                idx,
-                is_final,
-                compressed_chunk.len()
-            );
-
-            let result = decompressor
-                .decompress(compressed_chunk, *is_final, usize::MAX)
-                .expect("Fragmented decompression failed");
-
-            decompressed_data.extend_from_slice(&result);
-
-            // Only the final frame should return data
-            if *is_final {
-                assert!(
-                    !result.is_empty(),
-                    "Final frame should return decompressed data"
-                );
-            } else {
-                assert!(!result.is_empty(), "Non-final frame should return None");
-            }
-        }
-
-        // Verify the decompressed data matches the original
-        assert_eq!(
-            &decompressed_data[..],
-            test_data.as_bytes(),
-            "Fragmented decompressed data doesn't match original"
-        );
-
-        println!("Fragmented frame test passed - data integrity maintained");
+        assert!(outputs.iter().all(|output| !output.is_empty()));
     }
 
+    /// Three messages of three fragments each, with the context kept between them.
     #[test]
     fn test_fragmented_frames_with_context() {
-        // Test fragmentation with context preservation across multiple messages
         let messages = [
             "First message with repetitive data: ".repeat(50),
             "Second message also repetitive: ".repeat(50),
@@ -1568,153 +1083,36 @@ mod tests {
         let mut compressor = Compressor::new(Compression::default(), HalfConfig::default());
         let mut decompressor = Decompressor::new(HalfConfig::default());
 
-        for (msg_idx, message) in messages.iter().enumerate() {
-            println!("Processing fragmented message {}", msg_idx + 1);
-
-            // Split each message into 3 fragments
-            let chunk_size = message.len() / 3;
-            let mut fragments = Vec::new();
-
-            for i in 0..3 {
-                let start = i * chunk_size;
-                let end = if i == 2 {
-                    message.len()
-                } else {
-                    (i + 1) * chunk_size
-                };
-                let chunk = &message.as_bytes()[start..end];
-                let is_final = i == 2;
-
-                let compressed = compressor.compress(chunk, is_final).unwrap_or_else(|_| {
-                    panic!(
-                        "Compression failed on message {} fragment {}",
-                        msg_idx + 1,
-                        i + 1
-                    )
-                });
-
-                fragments.push((compressed, is_final));
-            }
-
-            // Decompress fragments
-            let mut decompressed_data = Vec::new();
-            for (frag_idx, (compressed, is_final)) in fragments.iter().enumerate() {
-                let result = decompressor
-                    .decompress(compressed, *is_final, usize::MAX)
-                    .unwrap_or_else(|_| {
-                        panic!(
-                            "Decompression failed on message {} fragment {}",
-                            msg_idx + 1,
-                            frag_idx + 1
-                        )
-                    });
-
-                decompressed_data.extend_from_slice(&result);
-            }
-
-            assert_eq!(
-                &decompressed_data[..],
-                message.as_bytes(),
-                "Message {} fragmented data doesn't match",
-                msg_idx + 1
-            );
+        for message in &messages {
+            let third = message.len() / 3;
+            let (first, rest) = message.as_bytes().split_at(third);
+            let (second, last) = rest.split_at(third);
+            round_trip_fragments(&mut compressor, &mut decompressor, &[first, second, last]);
         }
-
-        println!("Fragmented frames with context test passed");
     }
 
+    /// Without context takeover the state is reset after every message, so the same
+    /// message always compresses to the same size.
     #[test]
     fn test_no_context_takeover_behavior() {
-        // Test that verifies no_context_takeover properly resets compression state
-        // between messages, ensuring consistent compression ratios unlike contextual compression
+        let message = "This is a repeated message. ".repeat(100);
+        let mut compressor = Compressor::new(Compression::default(), NO_CONTEXT);
+        let mut decompressor = Decompressor::new(NO_CONTEXT);
 
-        let repetitive_message = "This is a repeated message. ".repeat(100);
-
-        // Test with contextual compression (maintains state)
-        let mut contextual_compressor =
-            Compressor::new(Compression::default(), HalfConfig::default());
-        let mut compressed_sizes_contextual = Vec::new();
-
-        for i in 0..5 {
-            let compressed = contextual_compressor
-                .compress(repetitive_message.as_bytes(), true)
-                .expect("Contextual compression failed");
-            compressed_sizes_contextual.push(compressed.len());
-            println!(
-                "Contextual compression round {}: {} bytes",
-                i + 1,
-                compressed.len()
-            );
+        let mut sizes = Vec::new();
+        for _ in 0..5 {
+            let compressed = compressor.compress(message.as_bytes(), true).unwrap();
+            sizes.push(compressed.len());
         }
+        assert!(sizes.iter().all(|&size| size == sizes[0]), "{sizes:?}");
 
-        // Test with no_context_takeover (resets state)
-        let mut no_context_compressor = Compressor::new(
-            Compression::default(),
-            HalfConfig {
-                no_context_takeover: true,
-                window_bits: None,
-            },
-        );
-        let mut compressed_sizes_no_context = Vec::new();
-
-        for i in 0..5 {
-            let compressed = no_context_compressor
-                .compress(repetitive_message.as_bytes(), true)
-                .expect("No-context compression failed");
-            compressed_sizes_no_context.push(compressed.len());
-            println!(
-                "No-context compression round {}: {} bytes",
-                i + 1,
-                compressed.len()
-            );
-        }
-
-        // With no_context_takeover, all compressed sizes should be identical
-        // because the compression state is reset each time
-        for i in 1..compressed_sizes_no_context.len() {
-            assert_eq!(
-                compressed_sizes_no_context[0],
-                compressed_sizes_no_context[i],
-                "No-context takeover should produce identical compression sizes, \
-                 but round 1 had {} bytes while round {} had {} bytes",
-                compressed_sizes_no_context[0],
-                i + 1,
-                compressed_sizes_no_context[i]
-            );
-        }
-
-        // Test decompression works correctly with no_context_takeover
-        let mut no_context_decompressor = Decompressor::new(HalfConfig {
-            no_context_takeover: true,
-            window_bits: None,
-        });
-
-        for i in 0..5 {
-            let compressed = no_context_compressor
-                .compress(repetitive_message.as_bytes(), true)
-                .expect("Compression failed");
-
-            let decompressed = no_context_decompressor
+        for round in 0..5 {
+            let compressed = compressor.compress(message.as_bytes(), true).unwrap();
+            let decompressed = decompressor
                 .decompress(&compressed, true, usize::MAX)
-                .expect("Decompression failed");
-
-            assert_eq!(
-                &decompressed[..],
-                repetitive_message.as_bytes(),
-                "Decompressed data doesn't match original on round {}",
-                i + 1
-            );
+                .unwrap();
+            assert_eq!(decompressed.as_ref(), message.as_bytes(), "round {round}");
         }
-
-        println!("No-context takeover behavior test passed");
-        println!(
-            "No-context compression sizes: {:?}",
-            compressed_sizes_no_context
-        );
-        println!(
-            "Contextual compression sizes: {:?}",
-            compressed_sizes_contextual
-        );
     }
 
     /// A peer may finish its deflate stream with a final block (BFINAL=1) and append
@@ -1724,31 +1122,24 @@ mod tests {
     /// See https://github.com/infinitefield/yawc/issues/40
     #[test]
     fn test_decompress_final_block_does_not_spin() {
-        let mut encoder = flate2::Compress::new(Compression::default(), false);
         let data = b"the quick brown fox jumps over the lazy dog";
+        let encoder = || flate2::Compress::new(Compression::default(), false);
 
-        let mut compressed = vec![0u8; 256];
-        encoder
-            .compress(data, &mut compressed, flate2::FlushCompress::Finish)
-            .expect("compression failed");
-        compressed.truncate(encoder.total_out() as usize);
-        // Trailing bytes after the final block, as seen in the wild.
-        compressed.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let mut inflate = Inflate::new(None);
+        for _ in 0..3 {
+            let mut compressed = finished(encoder(), data);
+            // Trailing bytes after the final block, as seen in the wild.
+            compressed.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
 
-        let mut inflate = Inflate::default();
-        let decompressed = inflate
-            .decompress(&compressed, true, usize::MAX)
-            .expect("decompression failed");
-        assert_eq!(decompressed.as_ref(), &data[..]);
+            let decompressed = inflate
+                .decompress(&compressed, true, usize::MAX)
+                .expect("decompression failed");
+            assert_eq!(decompressed.as_ref(), &data[..]);
+            assert!(!inflate.stream_ended);
+        }
 
         // The context is reset, so the next message decompresses too.
-        let mut encoder = flate2::Compress::new(Compression::default(), false);
-        let mut compressed = vec![0u8; 256];
-        encoder
-            .compress(data, &mut compressed, flate2::FlushCompress::Finish)
-            .expect("compression failed");
-        compressed.truncate(encoder.total_out() as usize);
-
+        let compressed = finished(encoder(), data);
         let decompressed = inflate
             .decompress(&compressed, true, usize::MAX)
             .expect("decompression failed");
@@ -1786,7 +1177,7 @@ mod tests {
     /// a final block plus four trailing bytes.
     #[test]
     fn test_decompress_issue_40_payload() {
-        let mut inflate = Inflate::default();
+        let mut inflate = Inflate::new(None);
         let decompressed = inflate
             .decompress(ISSUE_40_PAYLOAD, true, usize::MAX)
             .expect("decompression failed");
@@ -1795,47 +1186,15 @@ mod tests {
         assert_eq!(decompressed.len(), 586);
     }
 
-    /// The no-context-takeover path shares `Inflate::write`, so it must survive a final
-    /// block too. Its own reset is redundant here but harmless.
-    #[test]
-    fn test_decompress_no_context_final_block() {
-        let data = b"the quick brown fox jumps over the lazy dog";
-        let finished = |data: &[u8]| {
-            let mut encoder = flate2::Compress::new(Compression::default(), false);
-            let mut out = vec![0u8; 256];
-            encoder
-                .compress(data, &mut out, flate2::FlushCompress::Finish)
-                .expect("compression failed");
-            out.truncate(encoder.total_out() as usize);
-            out
-        };
-
-        let mut inflate = Inflate::default();
-        for _ in 0..3 {
-            let mut compressed = finished(data);
-            compressed.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
-
-            let decompressed = inflate
-                .decompress(&compressed, true, usize::MAX)
-                .expect("decompression failed");
-            assert_eq!(decompressed.as_ref(), &data[..]);
-            assert!(!inflate.stream_ended);
-        }
-    }
-
     /// A final block arriving on a non-final fragment leaves the flag set until the
     /// message completes, and must not spin on the remaining fragments either.
     #[test]
     fn test_decompress_final_block_mid_fragment() {
         let data = b"the quick brown fox jumps over the lazy dog";
-        let mut encoder = flate2::Compress::new(Compression::default(), false);
-        let mut compressed = vec![0u8; 256];
-        encoder
-            .compress(data, &mut compressed, flate2::FlushCompress::Finish)
-            .expect("compression failed");
-        compressed.truncate(encoder.total_out() as usize);
+        let encoder = flate2::Compress::new(Compression::default(), false);
+        let compressed = finished(encoder, data);
 
-        let mut inflate = Inflate::default();
+        let mut inflate = Inflate::new(None);
         let first = inflate
             .decompress(&compressed, false, usize::MAX)
             .expect("decompression failed");
@@ -1861,8 +1220,8 @@ mod tests {
         ];
 
         for bits in 9..=15u8 {
-            let mut deflate = Deflate::new_with_window_bits(Compression::default(), bits);
-            let mut inflate = Inflate::new_with_window_bits(bits);
+            let mut deflate = Deflate::new(Compression::default(), Some(bits));
+            let mut inflate = Inflate::new(Some(bits));
 
             for message in messages {
                 let compressed = deflate.compress(message, true).expect("compression failed");
@@ -1883,8 +1242,8 @@ mod tests {
     #[test]
     fn test_window_bits_round_trip_no_context() {
         for bits in 9..=15u8 {
-            let mut deflate = Deflate::new_with_window_bits(Compression::default(), bits);
-            let mut inflate = Inflate::new_with_window_bits(bits);
+            let mut deflate = Deflate::new(Compression::default(), Some(bits));
+            let mut inflate = Inflate::new(Some(bits));
 
             for i in 0..4 {
                 let message = format!("message number {i} with some repeated repeated text");
@@ -1910,7 +1269,7 @@ mod tests {
     #[cfg(feature = "zlib")]
     #[test]
     fn test_decompress_issue_40_payload_window_bits_10() {
-        let mut inflate = Inflate::new_with_window_bits(10);
+        let mut inflate = Inflate::new(Some(10));
         let decompressed = inflate
             .decompress(ISSUE_40_PAYLOAD, true, usize::MAX)
             .expect("decompression failed");
@@ -1922,18 +1281,14 @@ mod tests {
     #[test]
     fn test_window_bits_final_block_does_not_spin() {
         for bits in 9..=15u8 {
-            let mut encoder =
+            let encoder =
                 flate2::Compress::new_with_window_bits(Compression::default(), false, bits);
             let data = b"the quick brown fox jumps over the lazy dog";
 
-            let mut compressed = vec![0u8; 256];
-            encoder
-                .compress(data, &mut compressed, flate2::FlushCompress::Finish)
-                .expect("compression failed");
-            compressed.truncate(encoder.total_out() as usize);
+            let mut compressed = finished(encoder, data);
             compressed.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
 
-            let mut inflate = Inflate::new_with_window_bits(bits);
+            let mut inflate = Inflate::new(Some(bits));
             let decompressed = inflate
                 .decompress(&compressed, true, usize::MAX)
                 .expect("decompression failed");
@@ -2045,18 +1400,12 @@ mod tests {
                 let len = rng.below(512);
                 let input = rng.bytes(len);
 
-                let mut inflate = if rng.below(2) == 0 {
-                    Inflate::default()
-                } else {
+                let window_bits = match rng.below(2) {
                     #[cfg(feature = "zlib")]
-                    {
-                        Inflate::new_with_window_bits(9 + rng.below(7) as u8)
-                    }
-                    #[cfg(not(feature = "zlib"))]
-                    {
-                        Inflate::default()
-                    }
+                    1 => Some(9 + rng.below(7) as u8),
+                    _ => None,
                 };
+                let mut inflate = Inflate::new(window_bits);
 
                 let stream_end = rng.below(2) == 0;
                 // Result is irrelevant, termination without panicking is the property.
@@ -2111,7 +1460,7 @@ mod tests {
                     _ => {}
                 }
 
-                let mut inflate = Inflate::default();
+                let mut inflate = Inflate::new(None);
 
                 // Deliver as one or more fragments, ending the message on the last.
                 let fragments = 1 + rng.below(3);
@@ -2143,38 +1492,27 @@ mod tests {
             let level = Compression::new(rng.below(10) as u32);
             let no_context = rng.below(2) == 0;
 
-            let (mut deflate, mut inflate) = match rng.below(2) {
+            let window_bits = match rng.below(2) {
                 #[cfg(feature = "zlib")]
-                0 => {
-                    let bits = 9 + rng.below(7) as u8;
-                    (
-                        Deflate::new_with_window_bits(level, bits),
-                        Inflate::new_with_window_bits(bits),
-                    )
-                }
-                _ => (Deflate::new(level), Inflate::default()),
+                0 => Some(9 + rng.below(7) as u8),
+                _ => None,
             };
+            let mut deflate = Deflate::new(level, window_bits);
+            let mut inflate = Inflate::new(window_bits);
 
             // Several messages over one connection, so context takeover is exercised.
             for _ in 0..1 + rng.below(4) {
                 let len = rng.below(2048);
                 let data = rng.payload(len);
 
-                let (compressed, decompressed) = if no_context {
-                    let compressed = deflate.compress(&data, true).expect("compression failed");
+                let compressed = deflate.compress(&data, true).expect("compression failed");
+                let decompressed = inflate
+                    .decompress(&compressed, true, usize::MAX)
+                    .expect("decompression failed");
+                if no_context {
                     deflate.reset();
-                    let decompressed = inflate
-                        .decompress(&compressed, true, usize::MAX)
-                        .expect("decompression failed");
                     inflate.reset();
-                    (compressed, decompressed)
-                } else {
-                    let compressed = deflate.compress(&data, true).expect("compression failed");
-                    let decompressed = inflate
-                        .decompress(&compressed, true, usize::MAX)
-                        .expect("decompression failed");
-                    (compressed, decompressed)
-                };
+                }
 
                 assert_eq!(
                     decompressed.as_ref(),
@@ -2192,7 +1530,7 @@ mod tests {
     /// stream with a single byte still pending was enough to spin the inflate loop.
     #[test]
     fn test_decompress_minimal_final_block() {
-        let mut inflate = Inflate::default();
+        let mut inflate = Inflate::new(None);
         let decompressed = inflate
             .decompress(&[0x03, 0x80], true, usize::MAX)
             .expect("decompression failed");
@@ -2306,7 +1644,7 @@ mod tests {
     fn inflate_flush_respects_the_output_limit() {
         let mut compressor = Compressor::new(Compression::default(), HalfConfig::default());
         let compressed = compressor.compress(&vec![b'a'; 1024 * 1024], true).unwrap();
-        let mut inflate = Inflate::default();
+        let mut inflate = Inflate::new(None);
         let mut prefix = [0; 1024];
         inflate
             .decompress
@@ -2327,8 +1665,8 @@ mod tests {
     fn an_empty_message_after_another_ends() {
         // zlib writes nothing for a second sync flush with no new input, which left
         // the flush waiting for the deflate suffix forever.
-        let mut deflate = Deflate::new(CompressionLevel::fast());
-        let mut inflate = Inflate::default();
+        let mut deflate = Deflate::new(CompressionLevel::fast(), None);
+        let mut inflate = Inflate::new(None);
         for message in [&b"hello"[..], b"", b"", b"again"] {
             let wire = deflate.compress(message, true).unwrap();
             let plain = inflate.decompress(&wire, true, 1024).unwrap();
