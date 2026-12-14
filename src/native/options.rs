@@ -313,12 +313,6 @@ impl Options {
     /// are recommended. For bandwidth-constrained scenarios where CPU usage is less critical,
     /// higher levels (7-9) may be preferable.
     ///
-    /// # Parameters
-    /// - `level`: The desired compression level, based on the [`CompressionLevel`] type.
-    ///
-    /// # Returns
-    /// A modified `Options` instance with the specified compression level.
-    ///
     /// # Example
     /// ```rust
     /// use yawc::{Options, CompressionLevel};
@@ -327,14 +321,10 @@ impl Options {
     ///     .with_compression_level(CompressionLevel::new(6)) // Balanced compression
     ///     .with_utf8(); // Enable UTF-8 validation
     /// ```
-    pub fn with_compression_level(self, level: CompressionLevel) -> Self {
-        let mut compression = self.compression.unwrap_or_default();
+    pub fn with_compression_level(mut self, level: CompressionLevel) -> Self {
+        let compression = self.compression.get_or_insert_with(Default::default);
         compression.level = level;
-
-        Self {
-            compression: Some(compression),
-            ..self
-        }
+        self
     }
 
     /// Disables compression for the WebSocket connection.
@@ -343,9 +333,6 @@ impl Options {
     /// messages sent over this connection will not be compressed. This is useful
     /// when compression would add unnecessary overhead, such as when sending
     /// already-compressed data or small messages.
-    ///
-    /// # Returns
-    /// A modified `Options` instance with compression disabled.
     pub fn without_compression(self) -> Self {
         Self {
             compression: None,
@@ -353,16 +340,10 @@ impl Options {
         }
     }
 
-    /// Sets the exclusive payload size limit for each incoming frame.
+    /// Sets the exclusive payload size limit, in bytes, for each incoming frame.
     ///
     /// Applies before and during decompression. Use [`Self::with_max_read_buffer`]
     /// to limit the total decompressed size of reassembled fragmented messages.
-    ///
-    /// # Parameters
-    /// - `size`: The maximum payload size in bytes.
-    ///
-    /// # Returns
-    /// A modified `Options` instance with the specified payload size limit.
     pub fn with_max_payload_read(self, size: usize) -> Self {
         Self {
             max_payload_read: Some(size),
@@ -370,18 +351,12 @@ impl Options {
         }
     }
 
-    /// Sets the maximum read buffer size for accumulated fragmented messages.
+    /// Sets the maximum read buffer size, in bytes, for accumulated fragmented messages.
     ///
     /// When receiving fragmented WebSocket messages, data is accumulated in a read buffer.
     /// The connection closes with code 1009 when the decompressed message size reaches
     /// this exclusive limit. Manual [`super::streaming::Streaming`] does not reassemble
     /// messages and only applies the per-frame payload limit.
-    ///
-    /// # Parameters
-    /// - `size`: Maximum size in bytes allowed for the read buffer
-    ///
-    /// # Returns
-    /// A modified `Options` instance with the specified read buffer size limit.
     pub fn with_max_read_buffer(self, size: usize) -> Self {
         Self {
             max_read_buffer: Some(size),
@@ -426,9 +401,6 @@ impl Options {
     /// When enabled, the WebSocket connection will verify that all received text messages
     /// contain valid UTF-8 data. This is particularly useful for cases where the source of messages
     /// is untrusted, ensuring data integrity.
-    ///
-    /// # Returns
-    /// A modified `Options` instance with UTF-8 validation enabled.
     pub fn with_utf8(self) -> Self {
         Self {
             check_utf8: true,
@@ -441,9 +413,6 @@ impl Options {
     /// When enabled, [Nagle's Algorithm](https://en.wikipedia.org/wiki/Nagle%27s_algorithm) will be
     /// disabled on the TCP socket. WebSocket messages will be sent immediately without waiting
     /// for additional data to be buffered, potentially improving latency.
-    ///
-    /// # Returns
-    /// A modified `Options` instance with TCP_NODELAY enabled.
     pub fn with_no_delay(self) -> Self {
         Self {
             no_delay: true,
@@ -456,12 +425,6 @@ impl Options {
     /// This protects against slow-loris style attacks where a peer sends fragments
     /// very slowly to hold connection resources.
     ///
-    /// # Parameters
-    /// - `timeout`: Maximum duration to wait for all fragments
-    ///
-    /// # Returns
-    /// A modified `Options` instance with the specified fragment timeout.
-    ///
     /// # Example
     /// ```rust
     /// use std::time::Duration;
@@ -470,16 +433,14 @@ impl Options {
     /// let options = Options::default()
     ///     .with_fragment_timeout(Duration::from_secs(30));
     /// ```
-    pub fn with_fragment_timeout(self, timeout: Duration) -> Self {
-        let mut fragmentation = self.fragmentation.unwrap_or_default();
+    pub fn with_fragment_timeout(mut self, timeout: Duration) -> Self {
+        let fragmentation = self.fragmentation.get_or_insert_with(Default::default);
         fragmentation.timeout = Some(timeout);
-        Self {
-            fragmentation: Some(fragmentation),
-            ..self
-        }
+        self
     }
 
-    /// Sets the maximum fragment size for automatic fragmentation of outgoing messages.
+    /// Sets the maximum fragment size, in bytes, for automatic fragmentation of outgoing
+    /// messages.
     ///
     /// When set, outgoing messages that exceed this size will be automatically
     /// fragmented into multiple frames. Each fragment will have a payload size
@@ -491,12 +452,6 @@ impl Options {
     /// manual fragments (`fin = false`, then `Continuation` frames) with this
     /// option unset, and await each send.
     ///
-    /// # Parameters
-    /// - `size`: Maximum fragment size in bytes
-    ///
-    /// # Returns
-    /// A modified `Options` instance with the specified fragment size.
-    ///
     /// # Example
     /// ```rust
     /// use yawc::Options;
@@ -504,26 +459,17 @@ impl Options {
     /// let options = Options::default()
     ///     .with_max_fragment_size(64 * 1024); // 64 KiB max per fragment
     /// ```
-    pub fn with_max_fragment_size(self, size: usize) -> Self {
-        let mut fragmentation = self.fragmentation.unwrap_or_default();
+    pub fn with_max_fragment_size(mut self, size: usize) -> Self {
+        let fragmentation = self.fragmentation.get_or_insert_with(Default::default);
         fragmentation.fragment_size = Some(size);
-        Self {
-            fragmentation: Some(fragmentation),
-            ..self
-        }
+        self
     }
 
-    /// Sets the backpressure boundary for the write buffer.
+    /// Sets the backpressure boundary for the write buffer, in bytes.
     ///
     /// When the write buffer exceeds this size, backpressure is applied to
     /// prevent unbounded memory growth. This is useful for flow control when
     /// sending large amounts of data.
-    ///
-    /// # Parameters
-    /// - `size`: Backpressure boundary in bytes
-    ///
-    /// # Returns
-    /// A modified `Options` instance with the specified backpressure boundary.
     ///
     /// # Example
     /// ```rust
@@ -543,20 +489,11 @@ impl Options {
     ///
     /// Limits the size of the client's decompression window, used during message decompression.
     /// This option is available only when compiled with the `zlib` feature.
-    ///
-    /// # Parameters
-    /// - `max_window_bits`: The maximum number of bits for the client decompression window.
-    ///
-    /// # Returns
-    /// A modified `Options` instance with the specified client max window size.
     #[cfg(feature = "zlib")]
-    pub fn with_client_max_window_bits(self, max_window_bits: u8) -> Self {
-        let mut compression = self.compression.unwrap_or_default();
+    pub fn with_client_max_window_bits(mut self, max_window_bits: u8) -> Self {
+        let compression = self.compression.get_or_insert_with(Default::default);
         compression.client_max_window_bits = Some(max_window_bits);
-        Self {
-            compression: Some(compression),
-            ..self
-        }
+        self
     }
 
     /// Configures the maximum window size for server-side compression.
@@ -569,17 +506,11 @@ impl Options {
     ///
     /// # Parameters
     /// - `max_window_bits`: The maximum number of bits for the server compression window (9-15).
-    ///
-    /// # Returns
-    /// A modified `Options` instance with the specified server max window size.
     #[cfg(feature = "zlib")]
-    pub fn with_server_max_window_bits(self, max_window_bits: u8) -> Self {
-        let mut compression = self.compression.unwrap_or_default();
+    pub fn with_server_max_window_bits(mut self, max_window_bits: u8) -> Self {
+        let compression = self.compression.get_or_insert_with(Default::default);
         compression.server_max_window_bits = Some(max_window_bits);
-        Self {
-            compression: Some(compression),
-            ..self
-        }
+        self
     }
 
     /// Disables context takeover for server-side compression.
@@ -597,16 +528,10 @@ impl Options {
     ///
     /// This setting corresponds to the "server_no_context_takeover" extension parameter
     /// in the WebSocket protocol negotiation.
-    ///
-    /// # Returns
-    /// A modified `Options` instance with server context takeover disabled.
-    pub fn server_no_context_takeover(self) -> Self {
-        let mut compression = self.compression.unwrap_or_default();
+    pub fn server_no_context_takeover(mut self) -> Self {
+        let compression = self.compression.get_or_insert_with(Default::default);
         compression.server_no_context_takeover = true;
-        Self {
-            compression: Some(compression),
-            ..self
-        }
+        self
     }
 
     /// Sends messages smaller than `bytes` uncompressed.
@@ -622,13 +547,10 @@ impl Options {
     ///     .with_low_latency_compression()
     ///     .with_compression_threshold(64);
     /// ```
-    pub fn with_compression_threshold(self, bytes: usize) -> Self {
-        let mut compression = self.compression.unwrap_or_default();
+    pub fn with_compression_threshold(mut self, bytes: usize) -> Self {
+        let compression = self.compression.get_or_insert_with(Default::default);
         compression.compression_threshold = bytes;
-        Self {
-            compression: Some(compression),
-            ..self
-        }
+        self
     }
 
     /// Sets [`Options::retained_buffer_limit`].
@@ -652,13 +574,10 @@ impl Options {
     ///
     /// See [`DeflateOptions::pool`]. Enables compression with the default settings if
     /// it was not already enabled.
-    pub fn with_deflate_pool(self, pool: DeflatePool) -> Self {
-        let mut compression = self.compression.unwrap_or_default();
+    pub fn with_deflate_pool(mut self, pool: DeflatePool) -> Self {
+        let compression = self.compression.get_or_insert_with(Default::default);
         compression.pool = Some(pool);
-        Self {
-            compression: Some(compression),
-            ..self
-        }
+        self
     }
 
     /// Disables context takeover for client-side compression.
@@ -675,16 +594,10 @@ impl Options {
     ///
     /// This setting corresponds to the "client_no_context_takeover" extension parameter
     /// in the WebSocket protocol negotiation.
-    ///
-    /// # Returns
-    /// A modified `Options` instance with client context takeover disabled.
-    pub fn client_no_context_takeover(self) -> Self {
-        let mut compression = self.compression.unwrap_or_default();
+    pub fn client_no_context_takeover(mut self) -> Self {
+        let compression = self.compression.get_or_insert_with(Default::default);
         compression.client_no_context_takeover = true;
-        Self {
-            compression: Some(compression),
-            ..self
-        }
+        self
     }
 }
 
@@ -791,14 +704,7 @@ impl DeflateOptions {
     pub fn low_latency() -> Self {
         Self {
             level: CompressionLevel::fast(),
-            #[cfg(feature = "zlib")]
-            server_max_window_bits: None,
-            #[cfg(feature = "zlib")]
-            client_max_window_bits: None,
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
-            compression_threshold: 0,
-            pool: None,
+            ..Self::default()
         }
     }
 
@@ -812,14 +718,7 @@ impl DeflateOptions {
     pub fn high_compression() -> Self {
         Self {
             level: CompressionLevel::best(),
-            #[cfg(feature = "zlib")]
-            server_max_window_bits: None,
-            #[cfg(feature = "zlib")]
-            client_max_window_bits: None,
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
-            compression_threshold: 0,
-            pool: None,
+            ..Self::default()
         }
     }
 
@@ -832,17 +731,7 @@ impl DeflateOptions {
     ///
     /// Best general-purpose configuration for most applications.
     pub fn balanced() -> Self {
-        Self {
-            level: CompressionLevel::default(),
-            #[cfg(feature = "zlib")]
-            server_max_window_bits: None,
-            #[cfg(feature = "zlib")]
-            client_max_window_bits: None,
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
-            compression_threshold: 0,
-            pool: None,
-        }
+        Self::default()
     }
 
     /// Called by the server when upgrading, with an offer [`WebSocketExtensions::agree`]
@@ -913,23 +802,12 @@ mod tests {
 
     #[test]
     fn test_merge_no_context_takeover() {
-        let server = DeflateOptions {
-            level: CompressionLevel::default(),
-            #[cfg(feature = "zlib")]
-            server_max_window_bits: None,
-            #[cfg(feature = "zlib")]
-            client_max_window_bits: None,
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
-            compression_threshold: 0,
-            pool: None,
-        };
+        let server = DeflateOptions::default();
 
         let client_offer = WebSocketExtensions {
-            server_max_window_bits: None,
-            client_max_window_bits: None,
             server_no_context_takeover: true,
             client_no_context_takeover: true,
+            ..Default::default()
         };
 
         let merged = server.merge(&client_offer);
@@ -941,23 +819,11 @@ mod tests {
     #[test]
     fn test_merge_no_context_takeover_server_requires() {
         let server = DeflateOptions {
-            level: CompressionLevel::default(),
-            #[cfg(feature = "zlib")]
-            server_max_window_bits: None,
-            #[cfg(feature = "zlib")]
-            client_max_window_bits: None,
             server_no_context_takeover: true,
-            client_no_context_takeover: false,
-            compression_threshold: 0,
-            pool: None,
+            ..Default::default()
         };
 
-        let client_offer = WebSocketExtensions {
-            server_max_window_bits: None,
-            client_max_window_bits: None,
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
-        };
+        let client_offer = WebSocketExtensions::default();
 
         let merged = server.merge(&client_offer);
 
@@ -970,20 +836,15 @@ mod tests {
     #[test]
     fn test_merge_window_bits_takes_minimum() {
         let server = DeflateOptions {
-            level: CompressionLevel::default(),
             server_max_window_bits: Some(15),
             client_max_window_bits: Some(15),
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
-            compression_threshold: 0,
-            pool: None,
+            ..Default::default()
         };
 
         let client_offer = WebSocketExtensions {
             server_max_window_bits: Some(Some(12)),
             client_max_window_bits: Some(Some(10)),
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
+            ..Default::default()
         };
 
         let merged = server.merge(&client_offer);
@@ -996,23 +857,12 @@ mod tests {
     #[cfg(feature = "zlib")]
     #[test]
     fn test_merge_window_bits_client_only() {
-        let server = DeflateOptions {
-            level: CompressionLevel::default(),
-            #[cfg(feature = "zlib")]
-            server_max_window_bits: None,
-            #[cfg(feature = "zlib")]
-            client_max_window_bits: None,
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
-            compression_threshold: 0,
-            pool: None,
-        };
+        let server = DeflateOptions::default();
 
         let client_offer = WebSocketExtensions {
             server_max_window_bits: Some(Some(12)),
             client_max_window_bits: Some(Some(10)),
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
+            ..Default::default()
         };
 
         let merged = server.merge(&client_offer);
@@ -1026,23 +876,12 @@ mod tests {
     #[test]
     fn test_merge_window_bits_server_only() {
         let server = DeflateOptions {
-            level: CompressionLevel::default(),
-            #[cfg(feature = "zlib")]
             server_max_window_bits: Some(14),
-            #[cfg(feature = "zlib")]
             client_max_window_bits: Some(13),
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
-            compression_threshold: 0,
-            pool: None,
+            ..Default::default()
         };
 
-        let client_offer = WebSocketExtensions {
-            server_max_window_bits: None,
-            client_max_window_bits: None,
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
-        };
+        let client_offer = WebSocketExtensions::default();
 
         let merged = server.merge(&client_offer);
 
@@ -1056,22 +895,17 @@ mod tests {
     #[test]
     fn test_merge_names_only_windows_both_sides_can_keep_to() {
         let server = DeflateOptions {
-            level: CompressionLevel::default(),
             // zlib's raw deflate has no 8-bit window, so the answer may not promise one.
             server_max_window_bits: Some(8),
             // Past what RFC 7692 lets an answer name.
             client_max_window_bits: Some(20),
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
-            compression_threshold: 0,
-            pool: None,
+            ..Default::default()
         };
 
         let client_offer = WebSocketExtensions {
             server_max_window_bits: Some(Some(12)),
             client_max_window_bits: Some(None),
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
+            ..Default::default()
         };
 
         let merged = server.merge(&client_offer);
@@ -1090,10 +924,8 @@ mod tests {
         let server = DeflateOptions::default();
 
         let client_offer = WebSocketExtensions {
-            server_max_window_bits: None,
             client_max_window_bits: Some(Some(8)),
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
+            ..Default::default()
         };
 
         // RFC 7692 gives the value from 8 to 15, and an answer cannot leave it out.
@@ -1111,8 +943,7 @@ mod tests {
         let client_offer = WebSocketExtensions {
             server_max_window_bits: Some(Some(15)),
             client_max_window_bits: Some(Some(10)),
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
+            ..Default::default()
         };
 
         // Accepting the limit means naming it (RFC 7692, Section 7.1.2.1). The client's
@@ -1126,24 +957,9 @@ mod tests {
     #[cfg(feature = "zlib")]
     #[test]
     fn test_merge_window_bits_none_both() {
-        let server = DeflateOptions {
-            level: CompressionLevel::default(),
-            #[cfg(feature = "zlib")]
-            server_max_window_bits: None,
-            #[cfg(feature = "zlib")]
-            client_max_window_bits: None,
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
-            compression_threshold: 0,
-            pool: None,
-        };
+        let server = DeflateOptions::default();
 
-        let client_offer = WebSocketExtensions {
-            server_max_window_bits: None,
-            client_max_window_bits: None,
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
-        };
+        let client_offer = WebSocketExtensions::default();
 
         let merged = server.merge(&client_offer);
 
@@ -1154,40 +970,22 @@ mod tests {
 
     #[test]
     fn test_merge_mixed_options() {
-        #[cfg(feature = "zlib")]
         let server = DeflateOptions {
-            level: CompressionLevel::default(),
+            #[cfg(feature = "zlib")]
             server_max_window_bits: Some(15),
+            #[cfg(feature = "zlib")]
             client_max_window_bits: Some(14),
             server_no_context_takeover: true,
-            client_no_context_takeover: false,
-            compression_threshold: 0,
-            pool: None,
+            ..Default::default()
         };
 
-        #[cfg(not(feature = "zlib"))]
-        let server = DeflateOptions {
-            level: CompressionLevel::default(),
-            server_no_context_takeover: true,
-            client_no_context_takeover: false,
-            compression_threshold: 0,
-            pool: None,
-        };
-
-        #[cfg(feature = "zlib")]
         let client_offer = WebSocketExtensions {
+            #[cfg(feature = "zlib")]
             server_max_window_bits: Some(Some(12)),
+            #[cfg(feature = "zlib")]
             client_max_window_bits: Some(Some(13)),
-            server_no_context_takeover: false,
             client_no_context_takeover: true,
-        };
-
-        #[cfg(not(feature = "zlib"))]
-        let client_offer = WebSocketExtensions {
-            server_max_window_bits: None,
-            client_max_window_bits: None,
-            server_no_context_takeover: false,
-            client_no_context_takeover: true,
+            ..Default::default()
         };
 
         let merged = server.merge(&client_offer);
@@ -1215,20 +1013,15 @@ mod tests {
     #[test]
     fn test_merge_client_offers_no_value() {
         let server = DeflateOptions {
-            level: CompressionLevel::default(),
             server_max_window_bits: Some(14),
             client_max_window_bits: Some(13),
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
-            compression_threshold: 0,
-            pool: None,
+            ..Default::default()
         };
 
         let client_offer = WebSocketExtensions {
             server_max_window_bits: Some(None), // Client offers parameter without value
             client_max_window_bits: Some(None), // Client offers parameter without value
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
+            ..Default::default()
         };
 
         let merged = server.merge(&client_offer);
@@ -1241,21 +1034,12 @@ mod tests {
     #[cfg(feature = "zlib")]
     #[test]
     fn test_merge_client_offers_no_value_server_no_preference() {
-        let server = DeflateOptions {
-            level: CompressionLevel::default(),
-            server_max_window_bits: None,
-            client_max_window_bits: None,
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
-            compression_threshold: 0,
-            pool: None,
-        };
+        let server = DeflateOptions::default();
 
         let client_offer = WebSocketExtensions {
             server_max_window_bits: Some(None), // Client offers parameter without value
             client_max_window_bits: Some(None), // Client offers parameter without value
-            server_no_context_takeover: false,
-            client_no_context_takeover: false,
+            ..Default::default()
         };
 
         let merged = server.merge(&client_offer);
@@ -1281,13 +1065,9 @@ mod tests {
         {
             // Server has a preference for client_max_window_bits
             let server = DeflateOptions {
-                level: CompressionLevel::default(),
                 server_max_window_bits: Some(15),
                 client_max_window_bits: Some(12), // Server prefers 12
-                server_no_context_takeover: false,
-                client_no_context_takeover: false,
-                compression_threshold: 0,
-                pool: None,
+                ..Default::default()
             };
 
             let merged = server.merge(&client_offer);
@@ -1305,13 +1085,7 @@ mod tests {
         #[cfg(not(feature = "zlib"))]
         {
             // Without zlib, server can't negotiate window bits
-            let server = DeflateOptions {
-                level: CompressionLevel::default(),
-                server_no_context_takeover: false,
-                client_no_context_takeover: false,
-                compression_threshold: 0,
-                pool: None,
-            };
+            let server = DeflateOptions::default();
 
             let merged = server.merge(&client_offer);
 
