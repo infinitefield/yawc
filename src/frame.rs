@@ -6,9 +6,8 @@
 //!
 //! ## Overview of WebSocket Frames
 //!
-//! WebSocket messages are transmitted as a sequence of frames. The module provides two main frame implementations:
-//!
-//! - [`Frame`]: Full frame with all protocol metadata and masking capabilities
+//! WebSocket messages are transmitted as a sequence of frames. [`Frame`] holds one frame:
+//! its payload, its protocol metadata and an optional masking key.
 //!
 //! ### Frame Binary Format
 //!
@@ -49,7 +48,7 @@
 //! - `fin`: Final fragment flag (1 bit)
 //! - `opcode`: Frame type identifier (4 bits)
 //! - `mask`: Optional 32-bit XOR masking key
-//! - `payload`: Frame data as `BytesMut`
+//! - `payload`: Frame data as `Bytes`
 //! - `is_compressed`: Per-message compression flag (1 bit, RSV1)
 //!
 //! ### Frame Construction
@@ -195,22 +194,13 @@ where
     T: Into<Bytes>,
 {
     fn from((opcode, payload): (OpCode, T)) -> Self {
-        Self {
-            fin: true,
-            opcode,
-            mask: None,
-            payload: payload.into(),
-            is_compressed: false,
-        }
+        Self::new(true, opcode, None, payload)
     }
 }
 
 /// Represents a WebSocket frame, encapsulating the data and metadata for message transmission.
 ///
 /// **This is the primary type for creating and working with WebSocket frames.**
-///
-/// A WebSocket frame carries both the payload data and essential metadata. Use the builder
-/// methods to create frames and accessor methods to inspect them safely
 ///
 /// A WebSocket frame is the fundamental unit of communication in the WebSocket protocol, carrying both
 /// the payload data and essential metadata. Frames can be categorized into two types:
@@ -269,13 +259,7 @@ impl Frame {
     /// let frame = Frame::text("Hello, WebSocket!");
     /// ```
     pub fn text(payload: impl Into<Bytes>) -> Self {
-        Self {
-            fin: true,
-            opcode: OpCode::Text,
-            mask: None,
-            payload: payload.into(),
-            is_compressed: false,
-        }
+        Self::new(true, OpCode::Text, None, payload)
     }
 
     /// Creates a binary frame with the given payload.
@@ -287,13 +271,7 @@ impl Frame {
     /// let frame = Frame::binary(vec![1, 2, 3, 4]);
     /// ```
     pub fn binary(payload: impl Into<Bytes>) -> Self {
-        Self {
-            fin: true,
-            opcode: OpCode::Binary,
-            mask: None,
-            payload: payload.into(),
-            is_compressed: false,
-        }
+        Self::new(true, OpCode::Binary, None, payload)
     }
 
     /// Creates a ping frame with the given payload.
@@ -305,13 +283,7 @@ impl Frame {
     /// let frame = Frame::ping("optional payload");
     /// ```
     pub fn ping(payload: impl Into<Bytes>) -> Self {
-        Self {
-            fin: true,
-            opcode: OpCode::Ping,
-            mask: None,
-            payload: payload.into(),
-            is_compressed: false,
-        }
+        Self::new(true, OpCode::Ping, None, payload)
     }
 
     /// Creates a pong frame with the given payload.
@@ -323,13 +295,7 @@ impl Frame {
     /// let frame = Frame::pong("");
     /// ```
     pub fn pong(payload: impl Into<Bytes>) -> Self {
-        Self {
-            fin: true,
-            opcode: OpCode::Pong,
-            mask: None,
-            payload: payload.into(),
-            is_compressed: false,
-        }
+        Self::new(true, OpCode::Pong, None, payload)
     }
 
     /// Creates a continuation frame with the given payload.
@@ -352,13 +318,7 @@ impl Frame {
     /// let last = Frame::continuation("!");
     /// ```
     pub fn continuation(payload: impl Into<Bytes>) -> Self {
-        Self {
-            fin: true,
-            opcode: OpCode::Continuation,
-            mask: None,
-            payload: payload.into(),
-            is_compressed: false,
-        }
+        Self::new(true, OpCode::Continuation, None, payload)
     }
 
     /// Sets the fin flag and returns self for method chaining.
@@ -394,13 +354,7 @@ impl Frame {
         payload.extend_from_slice(&code16.to_be_bytes());
         payload.extend_from_slice(reason);
 
-        Self {
-            fin: true,
-            opcode: OpCode::Close,
-            mask: None,
-            payload: payload.into(),
-            is_compressed: false,
-        }
+        Self::new(true, OpCode::Close, None, payload)
     }
 
     pub(crate) fn into_fragments(self, partition: usize) -> impl Iterator<Item = Frame> {
@@ -448,28 +402,10 @@ impl Frame {
 
     /// Creates a close frame with a raw payload (for internal use).
     pub(crate) fn close_raw<T: Into<Bytes>>(payload: T) -> Self {
-        Self {
-            fin: true,
-            opcode: OpCode::Close,
-            mask: None,
-            is_compressed: false,
-            payload: payload.into(),
-        }
+        Self::new(true, OpCode::Close, None, payload)
     }
 
-    /// Low-level constructor for creating frames with full control.
-    ///
-    /// Most users should use the helper methods like `Frame::text()`, `Frame::binary()`, etc.
-    /// This constructor is for advanced use cases requiring precise control over frame flags.
-    ///
-    /// # Parameters
-    /// - `fin`: Indicates if this frame is the final fragment in a message.
-    /// - `opcode`: The operation code of the frame, defining its type (e.g., Text, Binary, Close).
-    /// - `mask`: Optional 4-byte masking key, typically used in client-to-server frames.
-    /// - `payload`: The frame payload data.
-    ///
-    /// # Returns
-    /// A new instance of `Frame` with the specified parameters.
+    /// Creates an uncompressed frame from its parts.
     pub(super) fn new(
         fin: bool,
         opcode: OpCode,
@@ -676,7 +612,7 @@ impl Frame {
     #[cfg(any(not(target_arch = "wasm32"), feature = "wasm"))]
     #[inline(always)]
     pub fn with_random_mask(mut self) -> Self {
-        self.mask = Some(rand::random::<u32>().to_ne_bytes());
+        self.set_random_mask();
         self
     }
 
@@ -759,8 +695,7 @@ impl Frame {
     #[inline]
     pub(super) fn set_random_mask_if_not_set(&mut self) {
         if self.mask.is_none() {
-            let mask = rand::random::<u32>().to_ne_bytes();
-            self.mask = Some(mask);
+            self.set_random_mask();
         }
     }
 
@@ -772,18 +707,17 @@ impl Frame {
         let compression = u8::from(self.is_compressed);
         let first_byte = (self.fin as u8) << 7 | compression << 6 | u8::from(self.opcode);
 
+        let mask_bit = if self.mask.is_some() { 0x80 } else { 0 };
         let len = self.payload.len();
 
+        dst.put_u8(first_byte);
         if len < 126 {
-            dst.put_u8(first_byte);
-            dst.put_u8(len as u8 | if self.mask.is_some() { 0x80 } else { 0 });
+            dst.put_u8(len as u8 | mask_bit);
         } else if len < 65536 {
-            dst.put_u8(first_byte);
-            dst.put_u8(126 | if self.mask.is_some() { 0x80 } else { 0 });
+            dst.put_u8(126 | mask_bit);
             dst.put_u16(len as u16);
         } else {
-            dst.put_u8(first_byte);
-            dst.put_u8(127 | if self.mask.is_some() { 0x80 } else { 0 });
+            dst.put_u8(127 | mask_bit);
             dst.put_u64(len as u64);
         }
 
@@ -793,239 +727,211 @@ impl Frame {
     }
 }
 
-/// Unit tests for the `yawc::frame` module.
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::close::CloseCode;
-    use bytes::{Bytes, BytesMut};
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    /// Tests for the `OpCode` enum.
-    mod opcode_tests {
-        use super::*;
+    #[test]
+    #[wasm_bindgen_test]
+    fn test_is_control() {
+        // Control frames
+        assert!(OpCode::Close.is_control());
+        assert!(OpCode::Ping.is_control());
+        assert!(OpCode::Pong.is_control());
 
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_is_control() {
-            // Control frames
-            assert!(OpCode::Close.is_control());
-            assert!(OpCode::Ping.is_control());
-            assert!(OpCode::Pong.is_control());
+        // Data frames
+        assert!(!OpCode::Continuation.is_control());
+        assert!(!OpCode::Text.is_control());
+        assert!(!OpCode::Binary.is_control());
+    }
 
-            // Data frames
-            assert!(!OpCode::Continuation.is_control());
-            assert!(!OpCode::Text.is_control());
-            assert!(!OpCode::Binary.is_control());
-        }
+    #[test]
+    #[wasm_bindgen_test]
+    fn test_try_from_u8_valid() {
+        assert_eq!(OpCode::try_from(0x0).unwrap(), OpCode::Continuation);
+        assert_eq!(OpCode::try_from(0x1).unwrap(), OpCode::Text);
+        assert_eq!(OpCode::try_from(0x2).unwrap(), OpCode::Binary);
+        assert_eq!(OpCode::try_from(0x8).unwrap(), OpCode::Close);
+        assert_eq!(OpCode::try_from(0x9).unwrap(), OpCode::Ping);
+        assert_eq!(OpCode::try_from(0xA).unwrap(), OpCode::Pong);
+    }
 
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_try_from_u8_valid() {
-            assert_eq!(OpCode::try_from(0x0).unwrap(), OpCode::Continuation);
-            assert_eq!(OpCode::try_from(0x1).unwrap(), OpCode::Text);
-            assert_eq!(OpCode::try_from(0x2).unwrap(), OpCode::Binary);
-            assert_eq!(OpCode::try_from(0x8).unwrap(), OpCode::Close);
-            assert_eq!(OpCode::try_from(0x9).unwrap(), OpCode::Ping);
-            assert_eq!(OpCode::try_from(0xA).unwrap(), OpCode::Pong);
-        }
-
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_try_from_u8_invalid() {
-            // Invalid opcodes should return an error
-            for &code in &[0x3, 0x4, 0x5, 0x6, 0x7, 0xB, 0xC, 0xD, 0xE, 0xF] {
-                assert!(OpCode::try_from(code).is_err());
-            }
-        }
-
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_from_opcode_to_u8() {
-            assert_eq!(u8::from(OpCode::Continuation), 0x0);
-            assert_eq!(u8::from(OpCode::Text), 0x1);
-            assert_eq!(u8::from(OpCode::Binary), 0x2);
-            assert_eq!(u8::from(OpCode::Close), 0x8);
-            assert_eq!(u8::from(OpCode::Ping), 0x9);
-            assert_eq!(u8::from(OpCode::Pong), 0xA);
+    #[test]
+    #[wasm_bindgen_test]
+    fn test_try_from_u8_invalid() {
+        // Invalid opcodes should return an error
+        for &code in &[0x3, 0x4, 0x5, 0x6, 0x7, 0xB, 0xC, 0xD, 0xE, 0xF] {
+            assert!(OpCode::try_from(code).is_err());
         }
     }
 
-    /// Tests for the `Frame` struct.
-    mod frame_tests {
-        use super::*;
+    #[test]
+    #[wasm_bindgen_test]
+    fn test_from_opcode_to_u8() {
+        assert_eq!(u8::from(OpCode::Continuation), 0x0);
+        assert_eq!(u8::from(OpCode::Text), 0x1);
+        assert_eq!(u8::from(OpCode::Binary), 0x2);
+        assert_eq!(u8::from(OpCode::Close), 0x8);
+        assert_eq!(u8::from(OpCode::Ping), 0x9);
+        assert_eq!(u8::from(OpCode::Pong), 0xA);
+    }
 
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_frame_text() {
-            let text = "Hello, WebSocket!";
-            let frame = Frame::text(text);
+    #[test]
+    #[wasm_bindgen_test]
+    fn test_frame_constructors() {
+        let cases: [(Frame, OpCode, &[u8]); 5] = [
+            (
+                Frame::text("Hello, WebSocket!"),
+                OpCode::Text,
+                b"Hello, WebSocket!",
+            ),
+            (
+                Frame::binary(vec![0x01, 0x02, 0x03]),
+                OpCode::Binary,
+                &[0x01, 0x02, 0x03],
+            ),
+            (
+                Frame::ping(&b"Ping payload"[..]),
+                OpCode::Ping,
+                b"Ping payload",
+            ),
+            (
+                Frame::pong(&b"Pong payload"[..]),
+                OpCode::Pong,
+                b"Pong payload",
+            ),
+            (
+                Frame::continuation(&b"continuation data"[..]),
+                OpCode::Continuation,
+                b"continuation data",
+            ),
+        ];
 
-            assert_eq!(frame.opcode(), OpCode::Text);
-            assert_eq!(frame.payload().as_ref(), text.as_bytes());
+        for (frame, opcode, payload) in cases {
+            assert_eq!(frame.opcode(), opcode);
+            assert_eq!(frame.payload().as_ref(), payload);
             assert!(frame.is_fin());
         }
+    }
 
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_frame_binary() {
-            let data = vec![0x01, 0x02, 0x03];
-            let frame = Frame::binary(data.clone());
+    #[test]
+    #[wasm_bindgen_test]
+    fn test_frame_close() {
+        let reason = "Normal closure";
+        let frame = Frame::close(CloseCode::Normal, reason);
 
-            assert_eq!(frame.opcode(), OpCode::Binary);
-            assert_eq!(frame.payload().as_ref(), &data[..]);
-            assert!(frame.is_fin());
-        }
+        assert_eq!(frame.opcode(), OpCode::Close);
+        assert!(frame.is_fin());
 
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_frame_close() {
-            let reason = "Normal closure";
-            let frame = Frame::close(CloseCode::Normal, reason);
+        // The payload should contain the close code (1000) and the reason
+        let mut expected_payload = Vec::new();
+        expected_payload.extend_from_slice(&1000u16.to_be_bytes());
+        expected_payload.extend_from_slice(reason.as_bytes());
 
-            assert_eq!(frame.opcode(), OpCode::Close);
-            assert!(frame.is_fin());
+        assert_eq!(frame.payload().as_ref(), &expected_payload[..]);
+        assert_eq!(frame.close_code(), Some(CloseCode::Normal));
+        assert_eq!(frame.close_reason().unwrap(), Some(reason));
+    }
 
-            // The payload should contain the close code (1000) and the reason
-            let mut expected_payload = Vec::new();
-            expected_payload.extend_from_slice(&1000u16.to_be_bytes());
-            expected_payload.extend_from_slice(reason.as_bytes());
+    #[test]
+    #[wasm_bindgen_test]
+    fn test_frame_close_raw() {
+        let payload = vec![0x03, 0xE8]; // Close code 1000 without reason
+        let frame = Frame::close_raw(payload.clone());
 
-            assert_eq!(frame.payload().as_ref(), &expected_payload[..]);
-            assert_eq!(frame.close_code(), Some(CloseCode::Normal));
-            assert_eq!(frame.close_reason().unwrap(), Some(reason));
-        }
+        assert_eq!(frame.opcode(), OpCode::Close);
+        assert_eq!(frame.payload().as_ref(), &payload[..]);
+        assert!(frame
+            .close_reason()
+            .is_ok_and(|reason| reason.is_some_and(|reason| reason.is_empty())));
+    }
 
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_frame_close_raw() {
-            let payload = vec![0x03, 0xE8]; // Close code 1000 without reason
-            let frame = Frame::close_raw(payload.clone());
+    #[test]
+    #[wasm_bindgen_test]
+    fn test_frame_empty_close() {
+        let frame = Frame::close_raw(vec![]);
 
-            assert_eq!(frame.opcode(), OpCode::Close);
-            assert_eq!(frame.payload().as_ref(), &payload[..]);
-            assert!(frame
-                .close_reason()
-                .is_ok_and(|reason| reason.is_some_and(|reason| reason.is_empty())));
-        }
+        assert_eq!(frame.opcode(), OpCode::Close);
+        assert!(frame.payload().is_empty());
+        assert!(frame.close_code().is_none());
+        assert!(frame.close_reason().is_ok_and(|reason| reason.is_none()));
+    }
 
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_frame_empty_close() {
-            let frame = Frame::close_raw(vec![]);
+    #[test]
+    #[wasm_bindgen_test]
+    fn test_frame_with_fin() {
+        let frame = Frame::text("fragment").with_fin(false);
 
-            assert_eq!(frame.opcode(), OpCode::Close);
-            assert!(frame.payload().is_empty());
-            assert!(frame.close_code().is_none());
-            assert!(frame.close_reason().is_ok_and(|reason| reason.is_none()));
-        }
+        assert!(!frame.is_fin());
+        assert_eq!(frame.opcode(), OpCode::Text);
+    }
 
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_frame_ping() {
-            let payload = b"Ping payload";
-            let frame = Frame::ping(&payload[..]);
+    #[test]
+    #[wasm_bindgen_test]
+    fn test_frame_fragmentation() {
+        // Test creating a fragmented message
+        let first = Frame::text("Hello, ").with_fin(false);
+        let middle = Frame::continuation("World").with_fin(false);
+        let last = Frame::continuation("!");
 
-            assert_eq!(frame.opcode(), OpCode::Ping);
-            assert_eq!(frame.payload().as_ref(), &payload[..]);
-        }
+        assert!(!first.is_fin());
+        assert_eq!(first.opcode(), OpCode::Text);
 
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_frame_pong() {
-            let payload = b"Pong payload";
-            let frame = Frame::pong(&payload[..]);
+        assert!(!middle.is_fin());
+        assert_eq!(middle.opcode(), OpCode::Continuation);
 
-            assert_eq!(frame.opcode(), OpCode::Pong);
-            assert_eq!(frame.payload().as_ref(), &payload[..]);
-        }
+        assert!(last.is_fin());
+        assert_eq!(last.opcode(), OpCode::Continuation);
+    }
 
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_frame_continuation() {
-            let payload = b"continuation data";
-            let frame = Frame::continuation(&payload[..]);
+    #[test]
+    #[wasm_bindgen_test]
+    fn test_frame_from_tuple() {
+        let frame = Frame::from((OpCode::Text, Bytes::from("Test")));
+        let (opcode, payload): (OpCode, Bytes) = frame.into();
 
-            assert_eq!(frame.opcode(), OpCode::Continuation);
-            assert_eq!(frame.payload().as_ref(), &payload[..]);
-            assert!(frame.is_fin());
-        }
+        assert_eq!(opcode, OpCode::Text);
+        assert_eq!(payload, Bytes::from("Test"));
+    }
 
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_frame_with_fin() {
-            let frame = Frame::text("fragment").with_fin(false);
+    #[test]
+    #[wasm_bindgen_test]
+    fn test_frame_from_tuple_bytes() {
+        let opcode = OpCode::Binary;
+        let payload = Bytes::from_static(b"\xDE\xAD\xBE\xEF");
 
-            assert!(!frame.is_fin());
-            assert_eq!(frame.opcode(), OpCode::Text);
-        }
+        let frame = Frame::from((opcode, payload.clone()));
 
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_frame_fragmentation() {
-            // Test creating a fragmented message
-            let first = Frame::text("Hello, ").with_fin(false);
-            let middle = Frame::continuation("World").with_fin(false);
-            let last = Frame::continuation("!");
+        assert_eq!(frame.opcode(), OpCode::Binary);
+        assert_eq!(frame.payload().as_ref(), payload.as_ref());
+    }
 
-            assert!(!first.is_fin());
-            assert_eq!(first.opcode(), OpCode::Text);
+    #[test]
+    #[wasm_bindgen_test]
+    fn test_frame_new() {
+        let payload = BytesMut::from("Test payload");
+        let frame = Frame::new(true, OpCode::Text, None, payload.clone());
 
-            assert!(!middle.is_fin());
-            assert_eq!(middle.opcode(), OpCode::Continuation);
+        assert!(frame.is_fin());
+        assert_eq!(frame.opcode(), OpCode::Text);
+        assert_eq!(frame.payload().as_ref(), payload.as_ref());
+    }
 
-            assert!(last.is_fin());
-            assert_eq!(last.opcode(), OpCode::Continuation);
-        }
+    #[test]
+    #[wasm_bindgen_test]
+    fn test_frame_as_str() {
+        let frame = Frame::text("Hello, World!");
+        assert_eq!(frame.as_str(), "Hello, World!");
+    }
 
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_frame_from_tuple() {
-            let frame = Frame::from((OpCode::Text, Bytes::from("Test")));
-            let (opcode, payload): (OpCode, Bytes) = frame.into();
+    #[test]
+    #[wasm_bindgen_test]
+    fn test_frame_is_utf8() {
+        let valid_utf8 = Frame::text("Hello, 世界");
+        assert!(valid_utf8.is_utf8());
 
-            assert_eq!(opcode, OpCode::Text);
-            assert_eq!(payload, Bytes::from("Test"));
-        }
-
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_frame_from_tuple_bytes() {
-            let opcode = OpCode::Binary;
-            let payload = Bytes::from_static(b"\xDE\xAD\xBE\xEF");
-
-            let frame = Frame::from((opcode, payload.clone()));
-
-            assert_eq!(frame.opcode(), OpCode::Binary);
-            assert_eq!(frame.payload().as_ref(), payload.as_ref());
-        }
-
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_frame_new() {
-            let payload = BytesMut::from("Test payload");
-            let frame = Frame::new(true, OpCode::Text, None, payload.clone());
-
-            assert!(frame.is_fin());
-            assert_eq!(frame.opcode(), OpCode::Text);
-            assert_eq!(frame.payload().as_ref(), payload.as_ref());
-        }
-
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_frame_as_str() {
-            let frame = Frame::text("Hello, World!");
-            assert_eq!(frame.as_str(), "Hello, World!");
-        }
-
-        #[test]
-        #[wasm_bindgen_test]
-        fn test_frame_is_utf8() {
-            let valid_utf8 = Frame::text("Hello, 世界");
-            assert!(valid_utf8.is_utf8());
-
-            let invalid_utf8 = Frame::binary(vec![0xFF, 0xFE, 0xFD]);
-            assert!(!invalid_utf8.is_utf8());
-        }
+        let invalid_utf8 = Frame::binary(vec![0xFF, 0xFE, 0xFD]);
+        assert!(!invalid_utf8.is_utf8());
     }
 }

@@ -199,28 +199,23 @@ impl Sink<Frame> for WebSocket {
     }
 
     fn start_send(self: Pin<&mut Self>, frame: Frame) -> Result<()> {
-        match frame.opcode() {
-            OpCode::Text => self
-                .stream
-                .send_with_str(frame.as_str())
-                .map_err(|_| WebSocketError::ConnectionClosed),
+        let sent = match frame.opcode() {
+            OpCode::Text => self.stream.send_with_str(frame.as_str()),
             OpCode::Binary => self
                 .stream
-                .send_with_js_u8_array(&js_sys::Uint8Array::from(frame.payload().as_ref()))
-                .map_err(|_| WebSocketError::ConnectionClosed),
+                .send_with_js_u8_array(&js_sys::Uint8Array::from(frame.payload().as_ref())),
             OpCode::Close => {
                 let code = frame.close_code().ok_or(WebSocketError::ConnectionClosed)?;
 
-                match frame.close_reason() {
-                    Ok(Some(reason)) => self.stream.close_with_code_and_reason(code.into(), reason),
-                    Ok(None) => self.stream.close_with_code(code.into()),
-                    Err(err) => return Err(err),
+                match frame.close_reason()? {
+                    Some(reason) => self.stream.close_with_code_and_reason(code.into(), reason),
+                    None => self.stream.close_with_code(code.into()),
                 }
-                .map_err(|_| WebSocketError::ConnectionClosed)
             }
             // All other types of payloads are taken care by the browser behind the scenes
             _ => Ok(()),
-        }
+        };
+        sent.map_err(|_| WebSocketError::ConnectionClosed)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
@@ -238,18 +233,14 @@ impl Stream for WebSocket {
     type Item = Result<Frame>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // Use the underlying receiver's poll_next and map the result
-        match ready!(self.receiver.poll_next_unpin(cx)) {
-            Some(Ok(message)) => Poll::Ready(Some(Ok(message))),
-            Some(Err(e)) => {
-                if matches!(e, WebSocketError::ConnectionClosed) {
-                    Poll::Ready(None)
-                } else {
-                    Poll::Ready(Some(Err(e)))
-                }
-            }
-            None => Poll::Ready(None),
-        }
+        // A closed connection ends the stream instead of yielding an error
+        let item = match ready!(self.receiver.poll_next_unpin(cx)) {
+            Some(Ok(message)) => Some(Ok(message)),
+            Some(Err(WebSocketError::ConnectionClosed)) => None,
+            Some(Err(e)) => Some(Err(e)),
+            None => None,
+        };
+        Poll::Ready(item)
     }
 }
 
