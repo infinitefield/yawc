@@ -981,7 +981,8 @@ where
 /// panic under the `smol` feature, where no tokio runtime is running.
 pub(crate) fn spawn_connection<F>(fut: F)
 where
-    F: std::future::Future<Output = ()> + Send + 'static,
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
 {
     #[cfg(not(feature = "smol"))]
     tokio::spawn(fut);

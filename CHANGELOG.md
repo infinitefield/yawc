@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- With the `smol` feature, HTTP/2 (RFC 8441) client handshakes no longer fail
+  with `DispatchGone`. hyper's HTTP/2 tasks were spawned with `tokio::spawn`,
+  which has no runtime to run on under smol.
 - A connection sends a Close frame before failing on a message that breaks the
   protocol across frames: a continuation frame with no message to continue, a
   new message before the previous one ends, an expired fragment timeout, or text
