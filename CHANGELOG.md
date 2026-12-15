@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- `WebSocketError` gains `HttpBuildError`, returned when a request cannot be
+  built, for example from an invalid header on the caller's request builder.
+- Sending a frame with FIN unset through `WebSocket` while automatic
+  fragmentation is on returns `WebSocketError::InvalidFragment` instead of
+  panicking.
 - `WebSocketError` gains `MaskedFrame`. Exhaustive matches need an arm for it.
 - `Options` gains `retained_buffer_limit`. Struct literals that list every
   field need it or `..Default::default()`.
@@ -27,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Connecting no longer panics on caller input: an invalid header on the request
+  builder, a URL with no host, a builder changed after it was first polled, or
+  `with_max_payload_read(usize::MAX)`. Each returns an error, and options set
+  on a builder after its first poll are ignored.
 - With `with_max_fragment_size`, closing a `WebSocket` sends the fragments still
   queued from the last message before the Close frame. It used to drop them.
 - With `with_max_fragment_size`, Ping, Pong and Close frames go out whole. A

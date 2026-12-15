@@ -2,6 +2,7 @@
 
 use std::{
     future::Future,
+    io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     task::{Context, Poll},
@@ -89,12 +90,36 @@ pub(crate) struct WsBuilderOpts {
 }
 
 impl<S> WebSocketBuilder<S> {
-    /// The options, which stay with the builder until it is first polled.
-    fn opts_mut(&mut self) -> &mut WsBuilderOpts {
-        let Some(opts) = &mut self.opts else {
-            unreachable!()
-        };
-        opts
+    /// Changes the options. Once the builder has been polled the connection is under way
+    /// with the options it had, and later changes are ignored.
+    fn set(mut self, change: impl FnOnce(&mut WsBuilderOpts)) -> Self {
+        if let Some(opts) = &mut self.opts {
+            change(opts);
+        }
+        self
+    }
+
+    /// Starts the connection on the first poll, then drives it.
+    fn poll_with<F>(
+        &mut self,
+        cx: &mut Context<'_>,
+        connect: impl FnOnce(WsBuilderOpts) -> F,
+    ) -> Poll<Result<WebSocket<S>>>
+    where
+        F: Future<Output = Result<WebSocket<S>>> + Send + 'static,
+    {
+        if let Some(opts) = self.opts.take() {
+            self.future = Some(Box::pin(connect(opts)));
+        }
+
+        match &mut self.future {
+            Some(future) => future.poll_unpin(cx),
+            // Only a builder whose HTTP version changed after its first poll has neither.
+            None => Poll::Ready(Err(io::Error::other(
+                "the HTTP version changed after the connection started",
+            )
+            .into())),
+        }
     }
 
     /// Creates a new WebSocketBuilder with the specified URL.
@@ -137,9 +162,8 @@ impl<S> WebSocketBuilder<S> {
     /// The builder for method chaining
     #[cfg(feature = "tls")]
     #[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
-    pub fn with_connector(mut self, connector: TlsConnector) -> Self {
-        self.opts_mut().connector = Some(connector);
-        self
+    pub fn with_connector(self, connector: TlsConnector) -> Self {
+        self.set(|opts| opts.connector = Some(connector))
     }
 
     /// Sets a custom TCP address for the WebSocket connection.
@@ -154,9 +178,8 @@ impl<S> WebSocketBuilder<S> {
     ///
     /// # Returns
     /// The builder for method chaining
-    pub fn with_tcp_address(mut self, address: SocketAddr) -> Self {
-        self.opts_mut().tcp_address = Some(address);
-        self
+    pub fn with_tcp_address(self, address: SocketAddr) -> Self {
+        self.set(|opts| opts.tcp_address = Some(address))
     }
 
     /// Binds the TCP socket to a local address before connecting.
@@ -170,9 +193,8 @@ impl<S> WebSocketBuilder<S> {
     ///
     /// # Returns
     /// The builder for method chaining
-    pub fn with_local_address(mut self, address: IpAddr) -> Self {
-        self.opts_mut().local_address = Some(address);
-        self
+    pub fn with_local_address(self, address: IpAddr) -> Self {
+        self.set(|opts| opts.local_address = Some(address))
     }
 
     /// Dials through a SOCKS5 proxy instead of connecting to the host directly.
@@ -200,9 +222,8 @@ impl<S> WebSocketBuilder<S> {
     ///     Ok(())
     /// }
     /// ```
-    pub fn with_proxy(mut self, proxy: Proxy) -> Self {
-        self.opts_mut().proxy = Some(proxy);
-        self
+    pub fn with_proxy(self, proxy: Proxy) -> Self {
+        self.set(|opts| opts.proxy = Some(proxy))
     }
 
     /// Sets WebSocket connection options.
@@ -215,9 +236,8 @@ impl<S> WebSocketBuilder<S> {
     ///
     /// # Returns
     /// The builder for method chaining
-    pub fn with_options(mut self, options: Options) -> Self {
-        self.opts_mut().establish_options = options;
-        self
+    pub fn with_options(self, options: Options) -> Self {
+        self.set(|opts| opts.establish_options = options)
     }
 
     /// Sets a custom HTTP request builder for the WebSocket handshake.
@@ -247,9 +267,8 @@ impl<S> WebSocketBuilder<S> {
     ///     Ok(())
     /// }
     /// ```
-    pub fn with_request(mut self, builder: HttpRequestBuilder) -> Self {
-        self.opts_mut().http_builder = builder;
-        self
+    pub fn with_request(self, builder: HttpRequestBuilder) -> Self {
+        self.set(|opts| opts.http_builder = builder)
     }
 }
 
@@ -281,11 +300,11 @@ impl WebSocketBuilder {
     /// # }
     /// ```
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
-    pub fn http_version(mut self, version: HttpVersion) -> WebSocketBuilder<super::HttpStream> {
-        self.opts_mut().version = version;
+    pub fn http_version(self, version: HttpVersion) -> WebSocketBuilder<super::HttpStream> {
+        let this = self.set(|opts| opts.version = version);
 
         WebSocketBuilder {
-            opts: self.opts,
+            opts: this.opts,
             future: None,
         }
     }
@@ -362,16 +381,7 @@ impl Future for WebSocketBuilder<super::HttpStream> {
     /// [`HttpWebSocket`](super::HttpWebSocket): the HTTP/2 handshake hands back a stream
     /// of a multiplexed connection rather than the socket underneath it.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        if let Some(opts) = this.opts.take() {
-            let future = super::connect_versioned(opts);
-            this.future = Some(Box::pin(future));
-        }
-
-        let Some(pinned) = &mut this.future else {
-            unreachable!()
-        };
-        pinned.poll_unpin(cx)
+        self.get_mut().poll_with(cx, super::connect_versioned)
     }
 }
 
@@ -389,15 +399,6 @@ impl Future for WebSocketBuilder {
     /// - `Poll::Ready(Err(_))` when connection fails
     /// - `Poll::Pending` when connection is still in progress
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        if let Some(opts) = this.opts.take() {
-            let future = WebSocket::connect_priv(opts);
-            this.future = Some(Box::pin(future));
-        }
-
-        let Some(pinned) = &mut this.future else {
-            unreachable!()
-        };
-        pinned.poll_unpin(cx)
+        self.get_mut().poll_with(cx, WebSocket::connect_priv)
     }
 }

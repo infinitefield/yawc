@@ -394,7 +394,9 @@ where
             0 => {}
             1 => return Err(WebSocketError::InvalidCloseFrame),
             _ => {
-                let code = frame.close_code().expect("close code");
+                let Some(code) = frame.close_code() else {
+                    return Err(WebSocketError::InvalidCloseFrame);
+                };
                 let _ = frame.close_reason()?;
 
                 if !code.is_allowed() {
@@ -452,7 +454,9 @@ where
             while !self.obligated_sends.is_empty() {
                 ready!(self.write_half.poll_ready(&mut self.stream, cx))?;
 
-                let next = self.obligated_sends.pop_front().expect("obligated send");
+                let Some(next) = self.obligated_sends.pop_front() else {
+                    break;
+                };
                 // RFC 6455, Section 5.5.1: only an endpoint that has not sent a Close frame
                 // answers one.
                 if next.opcode == OpCode::Close && self.write_half.close_sent() {
