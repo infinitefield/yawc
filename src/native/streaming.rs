@@ -66,9 +66,90 @@ use crate::{
     codec::{self, Codec},
     compression::{Compressor, Decompressor},
     frame::MAX_HEAD_SIZE,
-    native::{ContextKind, WakeProxy},
-    Frame, Negotiation, OpCode, ReadHalf, Result, Role, WebSocketError, WriteHalf,
+    Frame, OpCode, ReadHalf, Result, Role, WebSocketError, WriteHalf,
 };
+
+use super::options::Negotiation;
+use futures_util::task::{waker_ref, ArcWake, AtomicWaker};
+use std::task::Waker;
+
+/// Type of context for wake operations in the WebSocket stream.
+///
+/// Used to distinguish between read and write operations when managing
+/// task waking in the WebSocket's asynchronous I/O operations.
+#[derive(Clone, Copy)]
+pub(super) enum ContextKind {
+    /// Indicates a read operation context
+    Read,
+    /// Indicates a write operation context
+    Write,
+}
+
+/// Manages separate wakers for read and write operations on the WebSocket stream.
+#[derive(Default)]
+struct WakeProxy {
+    /// Waker for read operations
+    read_waker: AtomicWaker,
+    /// Waker for write operations
+    write_waker: AtomicWaker,
+}
+
+impl ArcWake for WakeProxy {
+    fn wake_by_ref(this: &Arc<Self>) {
+        match (this.read_waker.take(), this.write_waker.take()) {
+            (Some(read), Some(write)) => {
+                // A single task may be waiting for both directions.
+                if !read.will_wake(&write) {
+                    write.wake();
+                }
+                read.wake();
+            }
+            (Some(waker), None) | (None, Some(waker)) => waker.wake(),
+            (None, None) => {}
+        }
+    }
+}
+
+impl WakeProxy {
+    #[inline]
+    fn set_waker(&self, kind: ContextKind, waker: &Waker) {
+        match kind {
+            ContextKind::Read => {
+                self.read_waker.register(waker);
+            }
+            ContextKind::Write => {
+                self.write_waker.register(waker);
+            }
+        }
+    }
+
+    /// Register only when an operation needs a wakeup, then recheck readiness.
+    #[inline]
+    fn poll_with_context<T>(
+        self: &Arc<Self>,
+        kind: ContextKind,
+        cx: &mut Context<'_>,
+        mut poll: impl FnMut(&mut Context<'_>) -> Poll<T>,
+    ) -> Poll<T> {
+        if let Poll::Ready(value) = self.with_context(&mut poll) {
+            return Poll::Ready(value);
+        }
+        self.set_waker(kind, cx.waker());
+        // A wake may have arrived before registration. Poll again so that readiness
+        // cannot be lost between the first poll and installing the caller's waker.
+        self.with_context(poll)
+    }
+
+    #[inline(always)]
+    fn with_context<F, R>(self: &Arc<Self>, f: F) -> R
+    where
+        F: FnOnce(&mut Context<'_>) -> R,
+    {
+        let waker = waker_ref(self);
+        let mut cx = Context::from_waker(&waker);
+        f(&mut cx)
+    }
+}
 
 /// The buffer size tokio-util starts `Framed` with, used when none is configured.
 const DEFAULT_BUFFER_CAPACITY: usize = 8 * 1024;
@@ -187,7 +268,7 @@ impl<S> Streaming<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    pub(crate) fn new(role: Role, stream: S, read_buf: Bytes, negotiated: &Negotiation) -> Self {
+    pub(super) fn new(role: Role, stream: S, read_buf: Bytes, negotiated: &Negotiation) -> Self {
         let decoder = codec::Decoder::new(role, negotiated.max_payload_read);
         let encoder = codec::Encoder::new(role);
         let codec = Codec::from((decoder, encoder));
@@ -790,5 +871,115 @@ mod tests {
         // The binary frame (10-byte header), then the reply to the client's Close.
         assert_eq!(sent.len(), 10 + 64 * 1024 + 4);
         assert_eq!(&sent[10 + 64 * 1024..], b"\x88\x02\x03\xe8");
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::{ContextKind, WakeProxy};
+    use futures_util::task::ArcWake;
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn readiness_during_registration_is_rechecked() {
+        let proxy = Arc::new(WakeProxy::default());
+        let count = Arc::new(WakeCount::default());
+        let waker = Waker::from(count);
+        let mut cx = Context::from_waker(&waker);
+        for kind in [ContextKind::Read, ContextKind::Write] {
+            let mut ready = false;
+            assert_eq!(
+                proxy.poll_with_context(kind, &mut cx, |cx| {
+                    if ready {
+                        Poll::Ready(42)
+                    } else {
+                        ready = true;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                }),
+                Poll::Ready(42)
+            );
+        }
+    }
+
+    #[test]
+    fn pending_operations_wake_both_tasks() {
+        let proxy = Arc::new(WakeProxy::default());
+        let read = Arc::new(WakeCount::default());
+        let write = Arc::new(WakeCount::default());
+        for (kind, count) in [(ContextKind::Read, &read), (ContextKind::Write, &write)] {
+            let waker = Waker::from(Arc::clone(count));
+            let mut cx = Context::from_waker(&waker);
+            assert!(proxy
+                .poll_with_context(kind, &mut cx, |_| Poll::<()>::Pending)
+                .is_pending());
+        }
+        WakeProxy::wake_by_ref(&proxy);
+        assert_eq!(read.0.load(Ordering::Relaxed), 1);
+        assert_eq!(write.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_shared_task_is_woken_once_and_can_register_again() {
+        let proxy = Arc::new(WakeProxy::default());
+        let count = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&count));
+        for expected in 1..=3 {
+            proxy.set_waker(ContextKind::Read, &waker);
+            proxy.set_waker(ContextKind::Write, &waker);
+            WakeProxy::wake_by_ref(&proxy);
+            assert_eq!(count.0.load(Ordering::Relaxed), expected);
+            WakeProxy::wake_by_ref(&proxy);
+            assert_eq!(count.0.load(Ordering::Relaxed), expected);
+        }
+    }
+
+    #[test]
+    fn either_direction_can_wake_on_its_own() {
+        let proxy = Arc::new(WakeProxy::default());
+        for kind in [ContextKind::Read, ContextKind::Write] {
+            let count = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&count));
+            proxy.set_waker(kind, &waker);
+            WakeProxy::wake_by_ref(&proxy);
+            assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn a_new_pending_caller_replaces_the_previous_waker() {
+        let proxy = Arc::new(WakeProxy::default());
+        let old = Arc::new(WakeCount::default());
+        let new = Arc::new(WakeCount::default());
+        for count in [&old, &new] {
+            let waker = Waker::from(Arc::clone(count));
+            let mut cx = Context::from_waker(&waker);
+            assert!(proxy
+                .poll_with_context(ContextKind::Read, &mut cx, |_| Poll::<()>::Pending)
+                .is_pending());
+        }
+        WakeProxy::wake_by_ref(&proxy);
+        assert_eq!(old.0.load(Ordering::Relaxed), 0);
+        assert_eq!(new.0.load(Ordering::Relaxed), 1);
     }
 }

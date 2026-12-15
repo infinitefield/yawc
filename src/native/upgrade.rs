@@ -1,22 +1,71 @@
 //! WebSocket upgrade handling for server-side connections.
 
 use std::{
+    borrow::BorrowMut,
     pin::Pin,
     task::{ready, Context, Poll},
 };
 
+use bytes::Bytes;
 use http_body_util::Empty;
 use hyper::{
-    header, http::Extensions, upgrade::OnUpgrade, HeaderMap, Method, Response, StatusCode,
+    header, http::Extensions, upgrade::OnUpgrade, HeaderMap, Method, Request, Response, StatusCode,
 };
 use hyper_util::rt::TokioIo;
 use pin_project_lite::pin_project;
-use sha1::{Digest, Sha1};
 
-use bytes::Bytes;
-
-use super::{HttpStream, Negotiation, Options, Role, UpgradeResult, WebSocket};
+use super::{
+    handshake::sec_websocket_protocol, options::Negotiation, HttpStream, Options, Role, WebSocket,
+};
 use crate::{compression::WebSocketExtensions, Result, WebSocketError};
+
+/// Type alias for HTTP responses used during WebSocket upgrade.
+///
+/// This alias represents the HTTP response sent back to clients during a WebSocket handshake.
+/// It encapsulates a response with empty body content, which is standard for WebSocket upgrades
+/// as the connection transitions from HTTP to the WebSocket protocol after handshake completion.
+///
+/// Used in conjunction with the [`UpgradeResult`] type to provide the necessary response headers
+/// for protocol switching during the WebSocket handshake process.
+pub type HttpResponse = Response<Empty<Bytes>>;
+
+/// The result type returned by WebSocket upgrade operations.
+///
+/// This type represents the result of a server-side WebSocket upgrade attempt, containing:
+/// - An HTTP response with the appropriate WebSocket upgrade headers to send to the client
+/// - A future that will resolve to a WebSocket connection once the protocol switch is complete
+///
+/// Both components must be handled for a successful upgrade:
+/// 1. Send the HTTP response to the client
+/// 2. Await the future to obtain the WebSocket connection
+pub type UpgradeResult = Result<(HttpResponse, UpgradeFut)>;
+
+impl WebSocket<HttpStream> {
+    /// Upgrades an HTTP connection to a WebSocket one.
+    pub fn upgrade<B>(request: impl BorrowMut<Request<B>>) -> UpgradeResult {
+        Self::upgrade_with_options(request, Options::default())
+    }
+
+    /// Attempts to upgrade an incoming `hyper::Request` to a WebSocket connection with customizable options.
+    ///
+    /// Handles both the HTTP/1.1 `Upgrade` handshake and, with the `http2` feature, the
+    /// RFC 8441 extended CONNECT handshake. The protocol is picked from the request, so
+    /// the same handler serves both.
+    ///
+    /// Accepting extended CONNECT also requires calling `enable_connect_protocol()` on
+    /// the hyper HTTP/2 server builder. Without it hyper never delivers the request.
+    pub fn upgrade_with_options<B>(
+        mut request: impl BorrowMut<Request<B>>,
+        options: Options,
+    ) -> UpgradeResult {
+        let request = request.borrow_mut();
+
+        let accept = accept_for(request.method(), request.extensions(), request.headers())?;
+        let offers = WebSocketExtensions::offers(request.headers());
+
+        respond(accept, &offers, hyper::upgrade::on(request), &options)
+    }
+}
 
 /// Represents an incoming WebSocket upgrade request that can be converted into a WebSocket connection.
 ///
@@ -198,7 +247,7 @@ where
 ///
 /// RFC 8441 drops the key exchange, so an extended CONNECT has none.
 #[cfg_attr(not(feature = "http2"), allow(unused_variables))]
-pub(super) fn accept_for(
+fn accept_for(
     method: &Method,
     extensions: &Extensions,
     headers: &HeaderMap,
@@ -229,7 +278,7 @@ pub(super) fn accept_for(
 }
 
 /// Builds the handshake response and the future that resolves to the WebSocket.
-pub(super) fn respond(
+fn respond(
     accept: Option<String>,
     offers: &[WebSocketExtensions],
     on_upgrade: OnUpgrade,
@@ -261,15 +310,6 @@ pub(super) fn respond(
     };
 
     Ok((response, stream))
-}
-
-pub(super) fn sec_websocket_protocol(key: &[u8]) -> String {
-    use base64::prelude::*;
-    let mut sha1 = Sha1::new();
-    sha1.update(key);
-    sha1.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"); // magic string
-    let result = sha1.finalize();
-    BASE64_STANDARD.encode(&result[..])
 }
 
 pin_project! {

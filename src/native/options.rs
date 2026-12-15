@@ -6,6 +6,123 @@ use crate::compression::{DeflatePool, WebSocketExtensions};
 #[cfg(feature = "zlib")]
 use crate::compression::{NEGOTIABLE_WINDOW_BITS, WINDOW_BITS};
 
+use crate::{
+    compression::{CompressionConfig, Compressor, Decompressor},
+    Result,
+};
+
+/// The maximum allowed payload size for reading, set to 1 MiB.
+///
+/// Frames with a payload size larger than this limit will be rejected to ensure memory safety
+/// and prevent excessively large messages from impacting performance.
+pub const MAX_PAYLOAD_READ: usize = 1024 * 1024;
+
+/// The maximum allowed read buffer size, set to 2 MiB.
+///
+/// When the read buffer exceeds this size, it will close the connection
+/// to prevent unbounded memory growth from fragmented messages.
+pub const MAX_READ_BUFFER: usize = 2 * 1024 * 1024;
+
+/// Parameters negotiated with the client or the server.
+#[derive(Debug, Default, Clone)]
+pub(super) struct Negotiation {
+    pub(super) compression: Option<CompressionConfig>,
+    pub(super) max_payload_read: usize,
+    pub(super) max_read_buffer: usize,
+    pub(super) read_buffer_capacity: Option<usize>,
+    pub(super) write_buffer_capacity: Option<usize>,
+    pub(super) retained_buffer_limit: Option<usize>,
+    pub(super) utf8: bool,
+    pub(super) fragmentation: Option<Fragmentation>,
+    pub(super) max_backpressure_write_boundary: Option<usize>,
+    /// Messages sent as one frame below this size skip compression.
+    pub(super) compression_threshold: usize,
+}
+
+impl Negotiation {
+    /// Resolves the negotiated extensions and the local options into the settings a
+    /// connection runs with.
+    ///
+    /// Every handshake path goes through here, so the mapping from [`Options`] lives in
+    /// one place.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the peer negotiated permessage-deflate but this side never
+    /// offered it. See [`CompressionConfig::resolve`].
+    pub(super) fn new(
+        extensions: Option<WebSocketExtensions>,
+        options: &Options,
+        role: Role,
+    ) -> Result<Self> {
+        let compression = CompressionConfig::resolve(
+            extensions.as_ref(),
+            options.compression.as_ref().map(|deflate| deflate.level),
+            role,
+        )?
+        .map(|config| {
+            let deflate = options.compression.as_ref();
+            config
+                .with_pool(deflate.and_then(|deflate| deflate.pool.clone()))
+                .with_retained_output(options.retained_buffer_limit)
+        });
+
+        // The read buffer holds at least two payloads unless told otherwise.
+        let max_payload_read = options.max_payload_read.unwrap_or(MAX_PAYLOAD_READ);
+        let max_read_buffer = options.max_read_buffer.unwrap_or(
+            options
+                .max_payload_read
+                .map(|payload_read| payload_read.saturating_mul(2))
+                .unwrap_or(MAX_READ_BUFFER),
+        );
+
+        Ok(Self {
+            compression,
+            max_payload_read,
+            max_read_buffer,
+            read_buffer_capacity: options.read_buffer_capacity,
+            write_buffer_capacity: options.write_buffer_capacity,
+            retained_buffer_limit: options.retained_buffer_limit,
+            utf8: options.check_utf8,
+            fragmentation: options.fragmentation.clone(),
+            max_backpressure_write_boundary: options.max_backpressure_write_boundary,
+            compression_threshold: options
+                .compression
+                .as_ref()
+                .map_or(0, |deflate| deflate.compression_threshold),
+        })
+    }
+
+    pub(super) fn compressor(&self) -> Option<Compressor> {
+        self.compression.as_ref().map(CompressionConfig::compressor)
+    }
+
+    pub(super) fn decompressor(&self) -> Option<Decompressor> {
+        self.compression
+            .as_ref()
+            .map(CompressionConfig::decompressor)
+    }
+}
+
+/// The role the WebSocket stream is taking.
+///
+/// When a server role is taken the frames will not be masked, unlike
+/// the client role, in which frames are masked.
+#[derive(Copy, Clone, PartialEq)]
+pub enum Role {
+    Server,
+    Client,
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Server => write!(f, "server"),
+            Self::Client => write!(f, "client"),
+        }
+    }
+}
+
 /// Type alias for the compression level used in WebSocket compression settings.
 ///
 /// This alias refers to `flate2::Compression`, allowing easy configuration of compression levels

@@ -1,3 +1,6 @@
+use hyper::upgrade::Upgraded;
+use hyper_util::rt::TokioIo;
+use std::io;
 use std::{
     pin::{pin, Pin},
     task::{Context, Poll},
@@ -76,6 +79,78 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaybeTlsStream<S> {
             MaybeTlsStream::Plain(s) => pin!(s).poll_shutdown(cx),
             #[cfg(feature = "tls")]
             MaybeTlsStream::Tls(s) => pin!(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// An enum representing the underlying WebSocket stream types based on the enabled features.
+pub enum HttpStream {
+    /// The reqwest-based WebSocket stream, available when the `reqwest` feature is enabled
+    #[cfg(feature = "reqwest")]
+    Reqwest(reqwest::Upgraded),
+    /// The hyper-based WebSocket stream
+    Hyper(TokioIo<Upgraded>),
+}
+
+impl From<TokioIo<Upgraded>> for HttpStream {
+    fn from(value: TokioIo<Upgraded>) -> Self {
+        Self::Hyper(value)
+    }
+}
+
+#[cfg(feature = "reqwest")]
+impl From<reqwest::Upgraded> for HttpStream {
+    fn from(value: reqwest::Upgraded) -> Self {
+        Self::Reqwest(value)
+    }
+}
+
+impl AsyncRead for HttpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(feature = "reqwest")]
+            Self::Reqwest(stream) => pin!(stream).poll_read(cx, buf),
+            Self::Hyper(stream) => pin!(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for HttpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::result::Result<usize, io::Error>> {
+        match self.get_mut() {
+            #[cfg(feature = "reqwest")]
+            Self::Reqwest(stream) => pin!(stream).poll_write(cx, buf),
+            Self::Hyper(stream) => pin!(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::result::Result<(), io::Error>> {
+        match self.get_mut() {
+            #[cfg(feature = "reqwest")]
+            Self::Reqwest(stream) => pin!(stream).poll_flush(cx),
+            Self::Hyper(stream) => pin!(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::result::Result<(), io::Error>> {
+        match self.get_mut() {
+            #[cfg(feature = "reqwest")]
+            Self::Reqwest(stream) => pin!(stream).poll_shutdown(cx),
+            Self::Hyper(stream) => pin!(stream).poll_shutdown(cx),
         }
     }
 }
