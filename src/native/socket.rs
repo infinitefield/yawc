@@ -3,7 +3,6 @@ use futures_util::{Sink, SinkExt, Stream};
 use std::{
     collections::VecDeque,
     future::poll_fn,
-    mem,
     pin::Pin,
     task::{ready, Context, Poll},
     time::{Duration, Instant},
@@ -19,7 +18,7 @@ use super::{
     streaming::{ContextKind, Streaming},
     Frame, HttpStream, MaybeTlsStream, OpCode, Options, ReadHalf, Role, WriteHalf,
 };
-use crate::{codec::Codec, Result, WebSocketError};
+use crate::{codec::Codec, frame::take_output, Result, WebSocketError};
 
 /// Type alias for WebSocket connections established via `connect`.
 ///
@@ -365,11 +364,7 @@ where
                 }
                 frame.opcode = first.opcode;
                 self.incoming = None;
-                frame.payload = if self.fragment_buffer.len() > self.retained {
-                    mem::take(&mut self.fragment_buffer).freeze()
-                } else {
-                    self.fragment_buffer.split().freeze()
-                };
+                frame.payload = take_output(&mut self.fragment_buffer, self.retained);
             }
             _ => return Ok(Some(frame)),
         }

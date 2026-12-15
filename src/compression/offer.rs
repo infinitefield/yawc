@@ -20,98 +20,38 @@ impl WebSocketExtensions {
     pub(crate) fn offers(headers: &hyper::HeaderMap) -> Vec<Self> {
         let mut offers = Vec::new();
         for value in headers.get_all(hyper::header::SEC_WEBSOCKET_EXTENSIONS) {
-            let Some(extensions) = value.to_str().ok().and_then(parse) else {
+            let Some(line) = value.to_str().ok() else {
                 return Vec::new();
             };
-            offers.extend(
-                extensions
-                    .iter()
-                    .filter(|extension| extension.name == PERMESSAGE_DEFLATE)
-                    .filter_map(|extension| offer(&extension.params)),
-            );
+            if Input(line).parse(&mut offers).is_none() {
+                return Vec::new();
+            }
         }
         offers
     }
-}
 
-/// An extension named in the header, with its parameters in order.
-struct Extension<'a> {
-    name: &'a str,
-    params: Vec<(&'a str, Option<Cow<'a, str>>)>,
-}
-
-/// Splits a header value into extensions, following `extension-list` in RFC 6455,
-/// Section 9.1, with optional whitespace around the separators.
-///
-/// Returns `None` if the value does not follow the grammar.
-fn parse(value: &str) -> Option<Vec<Extension<'_>>> {
-    let mut input = Input(value);
-    let mut extensions = Vec::new();
-
-    loop {
-        input.skip_whitespace();
-        // A list may hold empty elements, which recipients skip (RFC 7230, Section 7).
-        if input.eat(b',') {
-            continue;
-        }
-        if input.is_empty() {
-            break;
-        }
-
-        let name = input.token()?;
-        let mut params = Vec::new();
-        loop {
-            input.skip_whitespace();
-            if !input.eat(b';') {
-                break;
+    /// Reject duplicate or unknown parameters without discarding other offers.
+    fn parameter(mut self, name: &str, value: Option<&str>) -> Option<Self> {
+        match (name, value) {
+            ("server_no_context_takeover", None) if !self.server_no_context_takeover => {
+                self.server_no_context_takeover = true;
             }
-            input.skip_whitespace();
-            let key = input.token()?;
-            input.skip_whitespace();
-            let value = if input.eat(b'=') {
-                input.skip_whitespace();
-                Some(input.value()?)
-            } else {
-                None
-            };
-            params.push((key, value));
-        }
-        extensions.push(Extension { name, params });
-
-        if !input.is_empty() && !input.eat(b',') {
-            return None;
-        }
-    }
-
-    Some(extensions)
-}
-
-/// Reads one permessage-deflate offer, or returns `None` if RFC 7692, Section 7.1 has the
-/// server decline it.
-fn offer(params: &[(&str, Option<Cow<'_, str>>)]) -> Option<WebSocketExtensions> {
-    let mut offer = WebSocketExtensions::default();
-
-    for (index, (name, value)) in params.iter().enumerate() {
-        if params[..index].iter().any(|(earlier, _)| earlier == name) {
-            return None;
-        }
-        match (*name, value.as_deref()) {
-            ("server_no_context_takeover", None) => offer.server_no_context_takeover = true,
-            ("client_no_context_takeover", None) => offer.client_no_context_takeover = true,
-            ("server_max_window_bits", Some(value)) => {
-                offer.server_max_window_bits = Some(Some(window_bits(value)?));
+            ("client_no_context_takeover", None) if !self.client_no_context_takeover => {
+                self.client_no_context_takeover = true;
             }
-            // Without a value, the client says it can keep to a limit the server picks
-            // (Section 7.1.2.2).
-            ("client_max_window_bits", None) => offer.client_max_window_bits = Some(None),
-            ("client_max_window_bits", Some(value)) => {
-                offer.client_max_window_bits = Some(Some(window_bits(value)?));
+            ("server_max_window_bits", Some(bits)) if self.server_max_window_bits.is_none() => {
+                self.server_max_window_bits = Some(Some(window_bits(bits)?));
+            }
+            ("client_max_window_bits", value) if self.client_max_window_bits.is_none() => {
+                self.client_max_window_bits = Some(match value {
+                    Some(bits) => Some(window_bits(bits)?),
+                    None => None,
+                });
             }
             _ => return None,
         }
+        Some(self)
     }
-
-    Some(offer)
 }
 
 /// A window size as RFC 7692 writes it: a decimal from 8 to 15 with no leading zeros.
@@ -125,8 +65,40 @@ fn window_bits(value: &str) -> Option<u8> {
 struct Input<'a>(&'a str);
 
 impl<'a> Input<'a> {
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    /// Syntax errors invalidate the whole header, even in extensions we skip.
+    fn parse(&mut self, offers: &mut Vec<WebSocketExtensions>) -> Option<()> {
+        loop {
+            self.skip_whitespace();
+            if self.eat(b',') {
+                continue;
+            }
+            if self.0.is_empty() {
+                return Some(());
+            }
+
+            let mut offer =
+                (self.token()? == PERMESSAGE_DEFLATE).then(WebSocketExtensions::default);
+            loop {
+                self.skip_whitespace();
+                if !self.eat(b';') {
+                    break;
+                }
+                self.skip_whitespace();
+                let key = self.token()?;
+                self.skip_whitespace();
+                let value = if self.eat(b'=') {
+                    self.skip_whitespace();
+                    Some(self.value()?)
+                } else {
+                    None
+                };
+                offer = offer.and_then(|o| o.parameter(key, value.as_deref()));
+            }
+            offers.extend(offer);
+            if !self.0.is_empty() && !self.eat(b',') {
+                return None;
+            }
+        }
     }
 
     fn skip_whitespace(&mut self) {
@@ -288,6 +260,8 @@ mod tests {
             // A parameter given twice.
             "permessage-deflate; server_no_context_takeover; server_no_context_takeover",
             "permessage-deflate; server_max_window_bits=10; server_max_window_bits=12",
+            "permessage-deflate; client_no_context_takeover; client_no_context_takeover",
+            "permessage-deflate; client_max_window_bits; client_max_window_bits=10",
             // Values the parameters do not allow.
             "permessage-deflate; server_no_context_takeover=1",
             "permessage-deflate; client_no_context_takeover=\"1\"",

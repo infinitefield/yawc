@@ -249,6 +249,16 @@ pub struct Frame {
 
 pub(crate) const MAX_HEAD_SIZE: usize = 16;
 
+/// Keep the allocation for reuse unless the payload exceeds the retained limit.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn take_output(output: &mut BytesMut, retained: usize) -> Bytes {
+    if output.len() > retained {
+        std::mem::take(output).freeze()
+    } else {
+        output.split().freeze()
+    }
+}
+
 impl Frame {
     /// Creates a text frame with the given payload.
     ///

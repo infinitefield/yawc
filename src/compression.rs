@@ -1,4 +1,4 @@
-use std::{io, mem};
+use std::io;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use flate2::{FlushCompress, FlushDecompress, Status};
@@ -11,7 +11,7 @@ use nom::{
     IResult, Parser,
 };
 
-use crate::{CompressionLevel, DeflateOptions, Role, WebSocketError};
+use crate::{frame::take_output, CompressionLevel, DeflateOptions, Role, WebSocketError};
 
 mod offer;
 mod pool;
@@ -260,14 +260,15 @@ impl CompressionConfig {
     /// ask for, which the client must fail on.
     pub(crate) fn resolve(
         extensions: Option<&WebSocketExtensions>,
-        level: Option<CompressionLevel>,
+        options: Option<&DeflateOptions>,
+        retained: Option<usize>,
         role: Role,
     ) -> crate::Result<Option<Self>> {
         let Some(extensions) = extensions else {
             return Ok(None);
         };
 
-        let Some(level) = level else {
+        let Some(options) = options else {
             return Err(WebSocketError::CompressionNotSupported);
         };
 
@@ -292,25 +293,12 @@ impl CompressionConfig {
         };
 
         Ok(Some(Self {
-            level,
+            level: options.level,
             outgoing,
             incoming,
-            pool: None,
-            retained_output: OUTPUT_CAPACITY,
+            pool: options.pool.clone(),
+            retained_output: retained.unwrap_or(0).max(OUTPUT_CAPACITY),
         }))
-    }
-
-    /// Shares deflate state through `pool` for directions without context takeover.
-    pub(crate) fn with_pool(self, pool: Option<DeflatePool>) -> Self {
-        Self { pool, ..self }
-    }
-
-    /// Keeps output buffers for reuse up to `limit` bytes; `None` keeps the default.
-    pub(crate) fn with_retained_output(self, limit: Option<usize>) -> Self {
-        Self {
-            retained_output: limit.map_or(OUTPUT_CAPACITY, |limit| limit.max(OUTPUT_CAPACITY)),
-            ..self
-        }
     }
 
     /// Builds the compressor for the direction this side writes.
@@ -513,16 +501,6 @@ fn invalid_input(message: impl Into<String>) -> io::Error {
 
 /// The output buffer a compressor or decompressor starts with.
 const OUTPUT_CAPACITY: usize = 1024;
-
-/// Splits off output up to `retained` bytes, so the buffer reuses its allocation;
-/// larger output takes the whole buffer with it.
-fn take_output(output: &mut BytesMut, retained: usize) -> Bytes {
-    if output.len() > retained {
-        mem::take(output).freeze()
-    } else {
-        output.split().freeze()
-    }
-}
 
 /// Returns a mutable slice to the next available chunk of memory in the BytesMut buffer.
 ///
@@ -770,7 +748,7 @@ mod tests {
     use crate::compression::{
         CompressionConfig, Compressor, Decompressor, Deflate, HalfConfig, Inflate, WINDOW_BITS,
     };
-    use crate::{CompressionLevel, Role, WebSocketError};
+    use crate::{CompressionLevel, DeflateOptions, Role, WebSocketError};
 
     use super::WebSocketExtensions;
 
@@ -1096,6 +1074,7 @@ mod tests {
     #[test]
     fn test_no_context_takeover_behavior() {
         let message = "This is a repeated message. ".repeat(100);
+        round_trip(HalfConfig::default(), &[message.as_bytes(); 5]);
         let mut compressor = Compressor::new(Compression::default(), NO_CONTEXT);
         let mut decompressor = Decompressor::new(NO_CONTEXT);
 
@@ -1548,14 +1527,16 @@ mod tests {
             server_no_context_takeover: true,
             client_no_context_takeover: false,
         };
-        let level = Some(CompressionLevel::default());
+        let options = DeflateOptions::default();
 
-        let client = CompressionConfig::resolve(Some(&extensions), level, Role::Client)
-            .expect("resolve")
-            .expect("negotiated");
-        let server = CompressionConfig::resolve(Some(&extensions), level, Role::Server)
-            .expect("resolve")
-            .expect("negotiated");
+        let client =
+            CompressionConfig::resolve(Some(&extensions), Some(&options), None, Role::Client)
+                .expect("resolve")
+                .expect("negotiated");
+        let server =
+            CompressionConfig::resolve(Some(&extensions), Some(&options), None, Role::Server)
+                .expect("resolve")
+                .expect("negotiated");
 
         // A client writes with the client_* half and reads the server_* half.
         assert!(!client.outgoing.no_context_takeover);
@@ -1583,7 +1564,8 @@ mod tests {
             for role in [Role::Client, Role::Server] {
                 let config = CompressionConfig::resolve(
                     Some(&extensions),
-                    Some(CompressionLevel::default()),
+                    Some(&DeflateOptions::default()),
+                    None,
                     role,
                 )
                 .expect("resolve")
@@ -1605,9 +1587,13 @@ mod tests {
     /// never offered; this used to panic on an unwrap instead.
     #[test]
     fn test_compression_config_rejects_unoffered_extension() {
-        let err =
-            CompressionConfig::resolve(Some(&WebSocketExtensions::default()), None, Role::Client)
-                .expect_err("an unoffered extension must be rejected");
+        let err = CompressionConfig::resolve(
+            Some(&WebSocketExtensions::default()),
+            None,
+            None,
+            Role::Client,
+        )
+        .expect_err("an unoffered extension must be rejected");
 
         assert!(matches!(err, WebSocketError::CompressionNotSupported));
     }
@@ -1615,7 +1601,7 @@ mod tests {
     /// No extension negotiated means no compression, not an error.
     #[test]
     fn test_compression_config_absent_without_extension() {
-        let config = CompressionConfig::resolve(None, None, Role::Client).expect("resolve");
+        let config = CompressionConfig::resolve(None, None, None, Role::Client).expect("resolve");
         assert!(config.is_none());
     }
 

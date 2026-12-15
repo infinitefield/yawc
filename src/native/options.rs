@@ -2,12 +2,11 @@
 
 use std::time::Duration;
 
-use crate::compression::{DeflatePool, WebSocketExtensions};
 #[cfg(feature = "zlib")]
 use crate::compression::{NEGOTIABLE_WINDOW_BITS, WINDOW_BITS};
 
 use crate::{
-    compression::{CompressionConfig, Compressor, Decompressor},
+    compression::{CompressionConfig, DeflatePool, WebSocketExtensions},
     Result,
 };
 
@@ -21,10 +20,10 @@ pub const MAX_PAYLOAD_READ: usize = 1024 * 1024;
 ///
 /// When the read buffer exceeds this size, it will close the connection
 /// to prevent unbounded memory growth from fragmented messages.
-pub const MAX_READ_BUFFER: usize = 2 * 1024 * 1024;
+pub const MAX_READ_BUFFER: usize = 2 * MAX_PAYLOAD_READ;
 
 /// Parameters negotiated with the client or the server.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug)]
 pub(super) struct Negotiation {
     pub(super) compression: Option<CompressionConfig>,
     pub(super) max_payload_read: usize,
@@ -57,24 +56,14 @@ impl Negotiation {
     ) -> Result<Self> {
         let compression = CompressionConfig::resolve(
             extensions.as_ref(),
-            options.compression.as_ref().map(|deflate| deflate.level),
+            options.compression.as_ref(),
+            options.retained_buffer_limit,
             role,
-        )?
-        .map(|config| {
-            let deflate = options.compression.as_ref();
-            config
-                .with_pool(deflate.and_then(|deflate| deflate.pool.clone()))
-                .with_retained_output(options.retained_buffer_limit)
-        });
-
-        // The read buffer holds at least two payloads unless told otherwise.
+        )?;
         let max_payload_read = options.max_payload_read.unwrap_or(MAX_PAYLOAD_READ);
-        let max_read_buffer = options.max_read_buffer.unwrap_or(
-            options
-                .max_payload_read
-                .map(|payload_read| payload_read.saturating_mul(2))
-                .unwrap_or(MAX_READ_BUFFER),
-        );
+        let max_read_buffer = options
+            .max_read_buffer
+            .unwrap_or(max_payload_read.saturating_mul(2));
 
         Ok(Self {
             compression,
@@ -91,16 +80,6 @@ impl Negotiation {
                 .as_ref()
                 .map_or(0, |deflate| deflate.compression_threshold),
         })
-    }
-
-    pub(super) fn compressor(&self) -> Option<Compressor> {
-        self.compression.as_ref().map(CompressionConfig::compressor)
-    }
-
-    pub(super) fn decompressor(&self) -> Option<Decompressor> {
-        self.compression
-            .as_ref()
-            .map(CompressionConfig::decompressor)
     }
 }
 
@@ -332,6 +311,10 @@ pub struct Fragmentation {
 }
 
 impl Options {
+    fn compression_mut(&mut self) -> &mut DeflateOptions {
+        self.compression.get_or_insert_with(Default::default)
+    }
+
     /// Configures payload and buffer size limits.
     ///
     /// This is a convenience method to set both limits at once instead of calling
@@ -439,8 +422,7 @@ impl Options {
     ///     .with_utf8(); // Enable UTF-8 validation
     /// ```
     pub fn with_compression_level(mut self, level: CompressionLevel) -> Self {
-        let compression = self.compression.get_or_insert_with(Default::default);
-        compression.level = level;
+        self.compression_mut().level = level;
         self
     }
 
@@ -609,8 +591,7 @@ impl Options {
     /// This option is available only when compiled with the `zlib` feature.
     #[cfg(feature = "zlib")]
     pub fn with_client_max_window_bits(mut self, max_window_bits: u8) -> Self {
-        let compression = self.compression.get_or_insert_with(Default::default);
-        compression.client_max_window_bits = Some(max_window_bits);
+        self.compression_mut().client_max_window_bits = Some(max_window_bits);
         self
     }
 
@@ -626,8 +607,7 @@ impl Options {
     /// - `max_window_bits`: The maximum number of bits for the server compression window (9-15).
     #[cfg(feature = "zlib")]
     pub fn with_server_max_window_bits(mut self, max_window_bits: u8) -> Self {
-        let compression = self.compression.get_or_insert_with(Default::default);
-        compression.server_max_window_bits = Some(max_window_bits);
+        self.compression_mut().server_max_window_bits = Some(max_window_bits);
         self
     }
 
@@ -647,8 +627,7 @@ impl Options {
     /// This setting corresponds to the "server_no_context_takeover" extension parameter
     /// in the WebSocket protocol negotiation.
     pub fn server_no_context_takeover(mut self) -> Self {
-        let compression = self.compression.get_or_insert_with(Default::default);
-        compression.server_no_context_takeover = true;
+        self.compression_mut().server_no_context_takeover = true;
         self
     }
 
@@ -666,8 +645,7 @@ impl Options {
     ///     .with_compression_threshold(64);
     /// ```
     pub fn with_compression_threshold(mut self, bytes: usize) -> Self {
-        let compression = self.compression.get_or_insert_with(Default::default);
-        compression.compression_threshold = bytes;
+        self.compression_mut().compression_threshold = bytes;
         self
     }
 
@@ -693,8 +671,7 @@ impl Options {
     /// See [`DeflateOptions::pool`]. Enables compression with the default settings if
     /// it was not already enabled.
     pub fn with_deflate_pool(mut self, pool: DeflatePool) -> Self {
-        let compression = self.compression.get_or_insert_with(Default::default);
-        compression.pool = Some(pool);
+        self.compression_mut().pool = Some(pool);
         self
     }
 
@@ -713,8 +690,7 @@ impl Options {
     /// This setting corresponds to the "client_no_context_takeover" extension parameter
     /// in the WebSocket protocol negotiation.
     pub fn client_no_context_takeover(mut self) -> Self {
-        let compression = self.compression.get_or_insert_with(Default::default);
-        compression.client_no_context_takeover = true;
+        self.compression_mut().client_no_context_takeover = true;
         self
     }
 }
@@ -869,40 +845,32 @@ impl DeflateOptions {
             )
         });
 
+        #[cfg(feature = "zlib")]
+        fn window(offered: Option<u8>, preference: Option<u8>) -> u8 {
+            match (offered, preference) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(bits), None) | (None, Some(bits)) => bits,
+                (None, None) => 9,
+            }
+        }
+
         WebSocketExtensions {
             // Accept client's no_context_takeover settings
             client_no_context_takeover: offered.client_no_context_takeover
                 || self.client_no_context_takeover,
             server_no_context_takeover: offered.server_no_context_takeover
                 || self.server_no_context_takeover,
-            // For window bits, take the minimum of what client offers and what server supports
+            // Only the server window may be set without an offer (RFC 7692, Section 7.1.2).
             #[cfg(feature = "zlib")]
-            client_max_window_bits: match (offered.client_max_window_bits, client_preference) {
-                // Client offers specific value, server has preference: take minimum
-                (Some(Some(c)), Some(s)) => Some(Some(c.min(s))),
-                // Client offers specific value, server has no preference: use client's
-                (Some(Some(c)), None) => Some(Some(c)),
-                // Client offers parameter without value, server has preference: use server's
-                (Some(None), Some(s)) => Some(Some(s)),
-                // Client offers parameter without value, server has no preference: use the minimum value
-                (Some(None), None) => Some(Some(9)),
-                // A client that did not offer the parameter must not get it back
-                // (RFC 7692, Section 7.1.2.2), so the server's preference goes unsent.
-                (None, _) => None,
-            },
+            client_max_window_bits: offered
+                .client_max_window_bits
+                .map(|bits| Some(window(bits, client_preference))),
             #[cfg(feature = "zlib")]
-            server_max_window_bits: match (offered.server_max_window_bits, server_preference) {
-                // Client offers specific value, server has preference: take minimum
-                (Some(Some(c)), Some(s)) => Some(Some(c.min(s))),
-                // Client offers specific value, server has no preference: use client's
-                (Some(Some(c)), None) => Some(Some(c)),
-                // Client offers parameter without value, server has preference: use server's
-                (Some(None), Some(s)) => Some(Some(s)),
-                // Client offers parameter without value, server has no preference: use the minimum value
-                (Some(None), None) => Some(Some(9)),
-                // Client doesn't offer, use server's preference (if any)
-                (None, s) => s.map(Some),
-            },
+            server_max_window_bits: match offered.server_max_window_bits {
+                Some(bits) => Some(window(bits, server_preference)),
+                None => server_preference,
+            }
+            .map(Some),
             #[cfg(not(feature = "zlib"))]
             client_max_window_bits: None,
             // Accepting an offer that limits the server's window means repeating the limit
