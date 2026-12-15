@@ -177,6 +177,11 @@ pub enum WebSocketError {
     #[error("Invalid UTF-8")]
     InvalidUTF8,
 
+    /// A client received a masked frame, which RFC 6455 forbids a server to send.
+    #[error("Server sent a masked frame")]
+    #[cfg(not(target_arch = "wasm32"))]
+    MaskedFrame,
+
     /// Continuation frame without initial frame.
     #[error("Invalid continuation frame")]
     #[cfg(not(target_arch = "wasm32"))]
@@ -319,6 +324,7 @@ impl WebSocketError {
         matches!(
             self,
             Self::InvalidFragment
+                | Self::MaskedFrame
                 | Self::FragmentTimeout
                 | Self::InvalidContinuationFrame
                 | Self::InvalidCloseFrame

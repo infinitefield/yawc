@@ -429,6 +429,7 @@ where
             | WebSocketError::ControlFrameFragmented
             | WebSocketError::PingFrameTooLarge
             | WebSocketError::InvalidFragment
+            | WebSocketError::MaskedFrame
             | WebSocketError::InvalidCloseFrame
             | WebSocketError::InvalidCloseCode
             | WebSocketError::FragmentTimeout

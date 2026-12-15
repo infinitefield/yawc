@@ -221,6 +221,11 @@ impl Decoder {
             None
         };
 
+        // RFC 6455, Section 5.1: a server never masks its frames.
+        if self.role == Role::Client && mask.is_some() {
+            return Err(WebSocketError::MaskedFrame);
+        }
+
         // Validate control frame requirements
         if opcode.is_control() && !fin {
             return Err(WebSocketError::ControlFrameFragmented);
@@ -374,5 +379,22 @@ mod tests {
             output.as_ref(),
             &[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
         );
+    }
+
+    /// RFC 6455, Section 5.1: a client closes the connection on a masked frame.
+    #[test]
+    fn a_client_rejects_a_masked_frame() {
+        use tokio_util::codec::Decoder as _;
+
+        let mut decoder = Decoder::new(Role::Client, 1024);
+        let mut input = BytesMut::from(
+            &[
+                0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58,
+            ][..],
+        );
+        assert!(matches!(
+            decoder.decode(&mut input),
+            Err(WebSocketError::MaskedFrame)
+        ));
     }
 }
