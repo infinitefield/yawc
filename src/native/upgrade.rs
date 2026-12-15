@@ -253,9 +253,7 @@ pub(super) fn respond(
         None => builder,
     };
 
-    let response = builder
-        .body(Empty::new())
-        .expect("bug: failed to build response");
+    let response = builder.body(Empty::new())?;
 
     let stream = UpgradeFut {
         inner: on_upgrade,
@@ -337,7 +335,11 @@ impl std::future::Future for UpgradeFut {
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         let this = self.project();
         let io = TokioIo::new(ready!(this.inner.poll(cx))?);
-        let negotiation = this.negotiation.take().unwrap();
+        // Only a future polled again after it completed finds this empty, and hyper's
+        // upgrade future has already panicked by then.
+        let Some(negotiation) = this.negotiation.take() else {
+            return Poll::Pending;
+        };
 
         Poll::Ready(Ok(WebSocket::new(
             Role::Server,

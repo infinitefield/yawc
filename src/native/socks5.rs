@@ -19,7 +19,7 @@ use tokio::{
 use url::{Host, Url};
 
 use super::connect_tcp;
-use crate::Result;
+use crate::{Result, WebSocketError};
 
 /// The protocol version this module speaks.
 const VERSION: u8 = 5;
@@ -466,9 +466,11 @@ impl Proxy {
             return Ok(Target::Addr(addr));
         }
 
-        let port = url.port_or_known_default().expect("port");
+        let port = url
+            .port_or_known_default()
+            .ok_or(WebSocketError::InvalidHttpScheme)?;
 
-        match url.host().expect("hostname") {
+        match url.host().ok_or(url::ParseError::EmptyHost)? {
             Host::Ipv4(ip) => Ok(Target::Addr(SocketAddr::from((ip, port)))),
             Host::Ipv6(ip) => Ok(Target::Addr(SocketAddr::from((ip, port)))),
             Host::Domain(domain) if self.remote_dns => Ok(Target::Domain {
@@ -537,7 +539,6 @@ pub enum Socks5Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::WebSocketError;
     use std::net::Ipv6Addr;
     use url::{Host, Url};
 

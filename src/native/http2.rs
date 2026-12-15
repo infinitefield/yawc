@@ -77,8 +77,7 @@ fn build_request(
     let mut request = builder
         .method(Method::CONNECT)
         .uri(uri)
-        .body(Empty::<Bytes>::new())
-        .expect("request build");
+        .body(Empty::<Bytes>::new())?;
 
     // Inserted rather than appended: 13 is the only version this speaks, and a caller
     // that set the header on `builder` would otherwise leave the request carrying two
@@ -94,7 +93,8 @@ fn build_request(
 
     if let Some(compression) = options.compression.as_ref() {
         let extensions = WebSocketExtensions::from(compression);
-        let header_value = extensions.to_string().parse().expect("extensions header");
+        let header_value =
+            HeaderValue::try_from(extensions.to_string()).map_err(hyper::http::Error::from)?;
         request
             .headers_mut()
             .insert(header::SEC_WEBSOCKET_EXTENSIONS, header_value);
@@ -208,6 +208,35 @@ fn connect_error(err: hyper::Error) -> WebSocketError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An invalid header on the caller's request builder is an error, not a panic.
+    #[test]
+    fn invalid_request_header_is_an_error() {
+        let builder = HttpRequestBuilder::new().header("x-bad", "a\nb");
+        let result = build_request(
+            &"wss://example.com/".parse().unwrap(),
+            &Options::default(),
+            builder,
+        );
+        assert!(matches!(result, Err(WebSocketError::HttpBuildError(_))));
+    }
+
+    /// Changing the version of a builder that was already polled fails the connection
+    /// instead of panicking.
+    #[tokio::test]
+    async fn http_version_after_polling_is_an_error() {
+        let mut builder = crate::WebSocket::connect("ws://127.0.0.1:1/".parse().unwrap());
+        // Poll once so the connection starts.
+        std::future::poll_fn(|cx| {
+            let _ = std::future::Future::poll(std::pin::Pin::new(&mut builder), cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(builder
+            .http_version(crate::HttpVersion::Http2)
+            .await
+            .is_err());
+    }
 
     fn request(url: &str, options: Options) -> Request<Empty<Bytes>> {
         build_request(&url.parse().unwrap(), &options, hyper::Request::builder()).unwrap()

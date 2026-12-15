@@ -306,6 +306,12 @@ pub enum WebSocketError {
     #[error(transparent)]
     HTTPError(#[from] hyper::Error),
 
+    /// An HTTP request or response could not be built, for example because a header on
+    /// the caller's request builder is invalid.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error(transparent)]
+    HttpBuildError(#[from] hyper::http::Error),
+
     #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
     #[error("js value: {0:?}")]
     Js(wasm_bindgen::JsValue),

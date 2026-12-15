@@ -2,7 +2,6 @@ use futures_channel::mpsc::{unbounded, UnboundedReceiver};
 use futures_util::{Sink, Stream, StreamExt};
 use std::{
     pin::Pin,
-    str::FromStr,
     task::{ready, Context, Poll},
 };
 use url::Url;
@@ -134,10 +133,9 @@ impl WebSocket {
         let onclose = EventClosure::new(move |event: Event| {
             let close_event = event.unchecked_into::<CloseEvent>();
             if !close_event.was_clean() {
-                web_sys::console::warn_1(
-                    &js_sys::JsString::from_str("WebSocket CloseEvent wasClean() == false")
-                        .unwrap(), // SAFETY: This always succeeds
-                );
+                web_sys::console::warn_1(&JsValue::from_str(
+                    "WebSocket CloseEvent wasClean() == false",
+                ));
             }
             let close_frame = Frame::close(close_event.code().into(), close_event.reason());
             let _ = tx.unbounded_send(Ok(close_frame));

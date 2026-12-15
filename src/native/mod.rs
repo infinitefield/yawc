@@ -131,7 +131,9 @@ use tokio_rustls::TlsConnector;
 use {
     bytes::{Bytes, BytesMut},
     http_body_util::Empty,
-    hyper::{header, upgrade::Upgraded, HeaderMap, Request, Response, StatusCode},
+    hyper::{
+        header, header::HeaderValue, upgrade::Upgraded, HeaderMap, Request, Response, StatusCode,
+    },
     hyper_util::rt::TokioIo,
     tokio::net::{lookup_host, TcpSocket, TcpStream, ToSocketAddrs},
 };
@@ -273,7 +275,7 @@ impl Negotiation {
         let max_read_buffer = options.max_read_buffer.unwrap_or(
             options
                 .max_payload_read
-                .map(|payload_read| payload_read * 2)
+                .map(|payload_read| payload_read.saturating_mul(2))
                 .unwrap_or(MAX_READ_BUFFER),
         );
 
@@ -703,7 +705,8 @@ impl FragmentLayer {
 /// ```
 ///
 /// **Important**: Attempting to send manual fragments (frames with `FIN=0`) through `WebSocket`
-/// while automatic fragmentation is enabled will panic. Use [`Streaming`] for manual fragmentation.
+/// while automatic fragmentation is enabled fails with [`WebSocketError::InvalidFragment`]. Use
+/// [`Streaming`] for manual fragmentation.
 ///
 /// See [`examples/streaming.rs`](https://github.com/infinitefield/yawc/blob/master/examples/streaming.rs)
 /// for a complete example of manual fragment control for streaming large files.
@@ -892,7 +895,8 @@ where
         // end of the response.
         let parts = upgraded
             .downcast::<TokioIo<S>>()
-            .expect("downcast own stream");
+            // Cannot fail: `http1_upgrade` hands hyper a `TokioIo<S>`.
+            .map_err(|_| io::Error::other("upgraded stream is not the one handed to hyper"))?;
         let stream = parts.io.into_inner();
 
         Ok(WebSocket::new(
@@ -921,19 +925,16 @@ async fn http1_upgrade<S>(
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    if !builder
-        .headers_ref()
-        .expect("header")
-        .contains_key(header::HOST)
-    {
-        let host = url.host().expect("hostname").to_string();
+    let host = url.host().ok_or(url::ParseError::EmptyHost)?;
 
-        let is_port_defined = url.port().is_some();
-        let port = url.port_or_known_default().expect("port");
-        let host_header = if is_port_defined {
-            format!("{host}:{port}")
-        } else {
-            host
+    // A builder in an error state has no headers; `body` below returns its error.
+    if builder
+        .headers_ref()
+        .is_some_and(|headers| !headers.contains_key(header::HOST))
+    {
+        let host_header = match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
         };
 
         builder = builder.header(header::HOST, host_header.as_str());
@@ -949,12 +950,12 @@ where
         .header(header::CONNECTION, "upgrade")
         .header(header::SEC_WEBSOCKET_KEY, key.as_str())
         .header(header::SEC_WEBSOCKET_VERSION, "13")
-        .body(Empty::<Bytes>::new())
-        .expect("request build");
+        .body(Empty::<Bytes>::new())?;
 
     if let Some(compression) = options.compression.as_ref() {
         let extensions = WebSocketExtensions::from(compression);
-        let header_value = extensions.to_string().parse().expect("extensions header");
+        let header_value =
+            HeaderValue::try_from(extensions.to_string()).map_err(hyper::http::Error::from)?;
         req.headers_mut()
             .insert(header::SEC_WEBSOCKET_EXTENSIONS, header_value);
     }
@@ -1016,7 +1017,7 @@ impl WebSocket<HttpStream> {
         client: reqwest::Client,
         options: Options,
     ) -> Result<WebSocket<HttpStream>> {
-        let host = url.host().expect("hostname").to_string();
+        let host = url.host().ok_or(url::ParseError::EmptyHost)?.to_string();
 
         let host_header = if let Some(port) = url.port() {
             format!("{host}:{port}")
@@ -1322,10 +1323,10 @@ where
             Some(size) if !item.opcode.is_control() => size,
             _ => return this.streaming.start_send_unpin(item),
         };
-        assert!(
-            item.is_fin(),
-            "Fragment the frames yourself or use `fragment_size`, but not both. Use Streaming"
-        );
+        // Fragment the frames yourself with `Streaming`, or use `fragment_size`, not both.
+        if !item.is_fin() {
+            return Err(WebSocketError::InvalidFragment);
+        }
         this.fragment_layer
             .outgoing_fragments
             .extend(item.into_fragments(fragment_size));
@@ -1520,7 +1521,7 @@ async fn connect_stream(opts: &WsBuilderOpts, alpn: &[&[u8]]) -> Result<MaybeTls
         Some(match opts.connector.clone() {
             Some(connector) => connector,
             #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
-            None => tls_connector_with_alpn(alpn),
+            None => tls_connector_with_alpn(alpn)?,
             #[cfg(not(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")))]
             None => return Err(WebSocketError::MissingTlsConnector),
         })
@@ -1533,7 +1534,11 @@ async fn connect_stream(opts: &WsBuilderOpts, alpn: &[&[u8]]) -> Result<MaybeTls
 
     #[cfg(feature = "tls")]
     if let Some(connector) = connector {
-        let host = opts.url.host().expect("hostname").to_string();
+        let host = opts
+            .url
+            .host()
+            .ok_or(url::ParseError::EmptyHost)?
+            .to_string();
         let domain = ServerName::try_from(host)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid dnsname"))?;
 
@@ -1556,8 +1561,12 @@ async fn dial(opts: &WsBuilderOpts) -> Result<TcpStream> {
         return Ok(connect_tcp(local, address).await?);
     }
 
-    let port = opts.url.port_or_known_default().expect("port");
-    Ok(match opts.url.host().expect("hostname") {
+    // `connect_stream` only lets `ws` and `wss` through, and both have a default port.
+    let port = opts
+        .url
+        .port_or_known_default()
+        .ok_or(WebSocketError::InvalidHttpScheme)?;
+    Ok(match opts.url.host().ok_or(url::ParseError::EmptyHost)? {
         Host::Domain(domain) => connect_tcp(local, (domain, port)).await?,
         Host::Ipv4(ip) => connect_tcp(local, (ip, port)).await?,
         Host::Ipv6(ip) => connect_tcp(local, (ip, port)).await?,
@@ -1611,7 +1620,7 @@ fn alpn_for(version: HttpVersion) -> &'static [&'static [u8]] {
 
 /// Creates a TLS connector offering the given ALPN protocols.
 #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
-fn tls_connector_with_alpn(alpn_protocols: &[&[u8]]) -> TlsConnector {
+fn tls_connector_with_alpn(alpn_protocols: &[&[u8]]) -> io::Result<TlsConnector> {
     let root_cert_store =
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
@@ -1627,13 +1636,14 @@ fn tls_connector_with_alpn(alpn_protocols: &[&[u8]]) -> TlsConnector {
     });
 
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        // Fails only for an installed default provider that supports no TLS version.
         .with_protocol_versions(rustls::ALL_VERSIONS)
-        .expect("versions")
+        .map_err(io::Error::other)?
         .with_root_certificates(root_cert_store)
         .with_no_client_auth();
     config.alpn_protocols = alpn_protocols.iter().map(|proto| proto.to_vec()).collect();
 
-    TlsConnector::from(Arc::new(config))
+    Ok(TlsConnector::from(Arc::new(config)))
 }
 
 #[cfg(test)]
@@ -2709,6 +2719,73 @@ mod tests {
         )
         .await
         .expect("handshake");
+    }
+
+    /// An invalid header on the caller's request builder is an error, not a panic.
+    #[tokio::test]
+    async fn invalid_request_header_is_an_error() {
+        let (client_io, _peer) = tokio::io::duplex(64);
+        let result = WebSocket::handshake_with_request(
+            "ws://localhost/".parse().unwrap(),
+            client_io,
+            Options::default(),
+            HttpRequest::builder().header("x-bad", "a\nb"),
+        )
+        .await;
+        assert!(matches!(result, Err(WebSocketError::HttpBuildError(_))));
+    }
+
+    /// A URL with no host is an error, not a panic.
+    #[tokio::test]
+    async fn url_without_host_is_an_error() {
+        let (client_io, _peer) = tokio::io::duplex(64);
+        let result = WebSocket::handshake(
+            "mailto:someone".parse().unwrap(),
+            client_io,
+            Options::default(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(WebSocketError::UrlParseError(url::ParseError::EmptyHost))
+        ));
+    }
+
+    /// A manual fragment sent while automatic fragmentation is on is an error.
+    #[tokio::test]
+    async fn manual_fragment_with_auto_fragmentation_is_an_error() {
+        let (mut client, _server) = create_websocket_pair_with_config(1024, Some(100), None);
+
+        let mut frame = Frame::binary(vec![0u8; 10]);
+        frame.set_fin(false);
+        assert!(matches!(
+            client.send(frame).await,
+            Err(WebSocketError::InvalidFragment)
+        ));
+    }
+
+    /// The default read buffer limit of twice the payload limit saturates.
+    #[test]
+    fn largest_payload_limit_does_not_overflow() {
+        let (io, _peer) = tokio::io::duplex(64);
+        let options = Options::default().with_max_payload_read(usize::MAX);
+        assert!(WebSocket::from_stream(io, Role::Client, options).is_ok());
+    }
+
+    /// Setting an option on a builder that was already polled does not panic.
+    #[tokio::test]
+    async fn builder_setters_after_polling_do_not_panic() {
+        let mut builder = WebSocket::connect("ws://127.0.0.1:1/".parse().unwrap());
+        // Poll once so the connection starts.
+        std::future::poll_fn(|cx| {
+            let _ = std::future::Future::poll(std::pin::Pin::new(&mut builder), cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let _ = builder
+            .with_options(Options::default())
+            .with_local_address(Ipv4Addr::LOCALHOST.into())
+            .await;
     }
 
     /// `localhost` usually also resolves to `::1`, which an IPv4 local address must skip.
