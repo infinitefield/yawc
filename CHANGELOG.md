@@ -27,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- With `with_max_fragment_size`, closing a `WebSocket` sends the fragments still
+  queued from the last message before the Close frame. It used to drop them.
+- With `with_max_fragment_size`, Ping, Pong and Close frames go out whole. A
+  control frame larger than the limit used to be split, which RFC 6455 forbids
+  and peers reject.
+- `with_max_fragment_size(0)` turns automatic fragmentation off. It used to
+  loop forever on the first message.
 - A client fails the connection with `WebSocketError::MaskedFrame` and Close
   code 1002 when the server sends a masked frame, as RFC 6455 requires. It used
   to accept the frame and hand back the payload still masked.

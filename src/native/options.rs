@@ -444,7 +444,8 @@ impl Options {
     ///
     /// When set, outgoing messages that exceed this size will be automatically
     /// fragmented into multiple frames. Each fragment will have a payload size
-    /// at or below this limit.
+    /// at or below this limit. Control frames are never fragmented, and a size of
+    /// zero turns automatic fragmentation off.
     ///
     /// With compression, the limit applies to the payload before compression,
     /// so a compressed frame on the wire can be slightly larger. To bound the

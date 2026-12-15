@@ -1255,7 +1255,11 @@ where
             streaming: Streaming::new(role, stream, read_buf, &opts),
             check_utf8: opts.utf8,
             fragment_layer: FragmentLayer::new(
-                opts.fragmentation.as_ref().and_then(|f| f.fragment_size),
+                // A size of zero turns fragmentation off rather than looping forever.
+                opts.fragmentation
+                    .as_ref()
+                    .and_then(|f| f.fragment_size)
+                    .filter(|&size| size > 0),
                 opts.max_read_buffer,
                 opts.fragmentation.as_ref().and_then(|f| f.timeout),
                 opts.retained_buffer_limit.unwrap_or(0),
@@ -1312,8 +1316,11 @@ where
 
     fn start_send(self: Pin<&mut Self>, item: Frame) -> std::result::Result<(), Self::Error> {
         let this = self.get_mut();
-        let Some(fragment_size) = this.fragment_layer.fragment_size else {
-            return this.streaming.start_send_unpin(item);
+        // RFC 6455, Section 5.5: control frames are never fragmented. `poll_ready` has
+        // already sent every queued fragment, so this keeps frames in order.
+        let fragment_size = match this.fragment_layer.fragment_size {
+            Some(size) if !item.opcode.is_control() => size,
+            _ => return this.streaming.start_send_unpin(item),
         };
         assert!(
             item.is_fin(),
@@ -1340,6 +1347,7 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<std::result::Result<(), Self::Error>> {
         let this = self.get_mut();
+        ready!(this.poll_flush_fragments(cx))?;
         this.streaming.poll_close_unpin(cx)
     }
 }
@@ -2303,6 +2311,47 @@ mod tests {
         let received = server_ws.next_frame().await.unwrap();
         assert_eq!(received.opcode(), OpCode::Binary);
         assert_eq!(received.payload(), large_payload.as_slice());
+    }
+
+    /// Closing sends the fragments still queued from the last message first.
+    #[tokio::test]
+    async fn close_sends_queued_fragments_first() {
+        let (mut client, mut server) = create_websocket_pair_with_config(8192, Some(100), None);
+
+        client.feed(Frame::binary(vec![1u8; 300])).await.unwrap();
+        client.close().await.unwrap();
+
+        let message = server.next_frame().await.unwrap();
+        assert_eq!(message.opcode(), OpCode::Binary);
+        assert_eq!(message.payload().len(), 300);
+        assert_eq!(server.next_frame().await.unwrap().opcode(), OpCode::Close);
+    }
+
+    /// A fragment size of zero turns automatic fragmentation off.
+    #[tokio::test]
+    async fn zero_fragment_size_sends_whole_messages() {
+        let (mut client, mut server) = create_websocket_pair_with_config(8192, Some(0), None);
+
+        let deadline = std::time::Duration::from_secs(5);
+        tokio::time::timeout(deadline, client.send(Frame::binary(vec![2u8; 300])))
+            .await
+            .expect("send finishes")
+            .unwrap();
+
+        let message = server.next_frame().await.unwrap();
+        assert_eq!(message.payload().len(), 300);
+    }
+
+    /// RFC 6455, Section 5.5: control frames are never fragmented.
+    #[tokio::test]
+    async fn control_frames_are_not_fragmented() {
+        let (mut client, mut server) = create_websocket_pair_with_config(8192, Some(10), None);
+
+        client.send(Frame::ping(vec![3u8; 50])).await.unwrap();
+
+        let ping = server.next_frame().await.unwrap();
+        assert_eq!(ping.opcode(), OpCode::Ping);
+        assert_eq!(ping.payload().len(), 50);
     }
 
     #[tokio::test]
