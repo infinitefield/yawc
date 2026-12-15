@@ -112,6 +112,13 @@ description = "Run the test suite with the http2 and axum features (nextest if a
 env = { "YAWC_TEST_FEATURES" = "--features http2,axum", "YAWC_TEST_DOC" = "0" }
 run_task = "test-runner"
 
+[tasks.test-smol]
+description = "Run the test suite with smol spawning the connection tasks (nextest if available)"
+# smol replaces tokio::spawn for hyper's connection tasks, HTTP/2 ones included, so the
+# RFC 8441 tests run with it.
+env = { "YAWC_TEST_FEATURES" = "--features http2,axum,smol", "YAWC_TEST_DOC" = "0" }
+run_task = "test-runner"
+
 [tasks.wasm]
 description = "Run the wasm tests in headless chrome and node"
 script_runner = "@shell"
@@ -168,6 +175,7 @@ dependencies = [
     "test-zlib",
     "test-axum",
     "test-http2",
+    "test-smol",
     "doc",
     "wasm",
     "autobahn-client",

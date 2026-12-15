@@ -29,7 +29,7 @@ use hyper::{
     ext::Protocol, header, header::HeaderValue, http::Extensions, Method, Request, Response,
     StatusCode,
 };
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use url::Url;
 
@@ -119,6 +119,23 @@ fn verify<B>(response: &Response<B>, options: Options) -> Result<Negotiation> {
     Negotiation::new(extensions, &options, Role::Client)
 }
 
+/// Runs the tasks hyper's HTTP/2 client spawns on whichever runtime is enabled.
+///
+/// `TokioExecutor` would call `tokio::spawn` from inside a smol task under the `smol`
+/// feature, where no tokio runtime is running.
+#[derive(Clone, Copy)]
+struct Spawner;
+
+impl<F> hyper::rt::Executor<F> for Spawner
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        super::spawn_connection(fut);
+    }
+}
+
 /// Performs an RFC 8441 handshake over an established HTTP/2-capable connection.
 ///
 /// `io` must be a stream the peer will speak HTTP/2 on: either a TLS stream that
@@ -142,7 +159,7 @@ where
     let request = build_request(&url, &options, builder)?;
 
     let (mut sender, conn) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(io)).await?;
+        hyper::client::conn::http2::handshake(Spawner, TokioIo::new(io)).await?;
 
     super::spawn_connection(async move {
         if let Err(err) = conn.await {

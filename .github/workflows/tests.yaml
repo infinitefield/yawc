@@ -37,6 +37,9 @@ jobs:
       - name: Test http2
         # axum comes along because the RFC 8441 extractor test needs both features.
         run: cargo test --verbose --features http2,axum
+      - name: Test smol
+        # smol spawns the hyper connection tasks, HTTP/2 ones included.
+        run: cargo test --verbose --features http2,axum,smol
       - name: Test without TLS
         run: cargo test --verbose --no-default-features --features axum,http2,reqwest
       - name: Test custom TLS
