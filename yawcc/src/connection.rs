@@ -26,7 +26,7 @@ use tokio_rustls::{
     },
     TlsConnector,
 };
-use url::Url;
+use url::{Position, Url};
 use yawc::{Options, Role, WebSocket};
 
 trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -189,20 +189,21 @@ impl Config {
 
     async fn connect_inner(&self) -> anyhow::Result<Socket> {
         let mut url = self.args.url.clone();
-        let mut headers = self.headers.clone();
-        let mut use_override = true;
+        let mut use_overrides = true;
         for hop in 0..=self.args.max_redirects {
-            let io = self.dial(&url, use_override).await?;
+            let io = self.dial(&url, use_overrides).await?;
             let key = STANDARD.encode(rand::random::<[u8; 16]>());
             let mut request = Request::builder()
                 .method("GET")
-                .uri(&url[url::Position::BeforePath..url::Position::AfterQuery]);
-            *request.headers_mut().context("invalid request")? = headers.clone();
+                .uri(&url[Position::BeforePath..Position::AfterQuery]);
             let h = request.headers_mut().context("invalid request")?;
+            if use_overrides {
+                *h = self.headers.clone();
+            }
             if !h.contains_key(header::HOST) {
                 h.insert(
                     header::HOST,
-                    HeaderValue::from_str(&authority(&url, false))?,
+                    HeaderValue::from_str(&url[Position::BeforeHost..Position::AfterPort])?,
                 );
             }
             h.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
@@ -261,8 +262,7 @@ impl Config {
                         "refusing cross-origin redirect with a client certificate"
                     );
                     // Custom headers may contain credentials under arbitrary names.
-                    headers.clear();
-                    use_override = false;
+                    use_overrides = false;
                 }
                 url = next;
                 continue;
@@ -287,12 +287,13 @@ impl Config {
                         .is_some_and(|v| v.as_bytes() == expected.as_bytes()),
                 "invalid Sec-WebSocket-Accept response"
             );
-            let protocols: Vec<_> = h.get_all(header::SEC_WEBSOCKET_PROTOCOL).iter().collect();
+            let mut protocols = h.get_all(header::SEC_WEBSOCKET_PROTOCOL).iter();
+            let selected = protocols.next();
             ensure!(
-                protocols.len() <= 1,
+                protocols.next().is_none(),
                 "server returned multiple subprotocols"
             );
-            match protocols.first() {
+            match selected {
                 Some(value) => {
                     let selected = value.to_str()?;
                     ensure!(
@@ -364,7 +365,7 @@ impl Config {
                 let destination = if let Some(address) = override_address {
                     first_address(address).await?.to_string()
                 } else {
-                    authority(url, true)
+                    format!("{}:{port}", &url[Position::BeforeHost..Position::AfterHost])
                 };
                 let mut request = Request::builder()
                     .method("CONNECT")
@@ -425,17 +426,6 @@ fn host_name(url: &Url) -> anyhow::Result<String> {
         url::Host::Ipv4(h) => h.to_string(),
         url::Host::Ipv6(h) => h.to_string(),
     })
-}
-fn authority(url: &Url, explicit_port: bool) -> String {
-    let host = url.host().expect("validated host");
-    if explicit_port || url.port().is_some() {
-        format!(
-            "{host}:{}",
-            url.port_or_known_default().expect("validated scheme")
-        )
-    } else {
-        host.to_string()
-    }
 }
 fn origin(url: &Url) -> (&str, Option<url::Host<&str>>, Option<u16>) {
     (url.scheme(), url.host(), url.port_or_known_default())

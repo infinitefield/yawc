@@ -167,13 +167,6 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-enum Event {
-    Input(Option<Input>),
-    Frame(yawc::Result<Frame>),
-    Stop(std::io::Result<()>),
-    Deadline,
-}
-
 pub async fn run<S>(
     mut ws: WebSocket<S>,
     mut input: Receiver,
@@ -190,25 +183,24 @@ where
     let signal = tokio::signal::ctrl_c();
     tokio::pin!(signal);
     loop {
-        let event = tokio::select! {
-            signal_result = &mut signal, if closing_code.is_none() => Event::Stop(signal_result),
-            _ = async { match deadline { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => Event::Deadline,
-            received = ws.next_frame() => Event::Frame(received),
-            event = input.recv(), if !input_done => Event::Input(event),
-        };
-        let frame = match event {
-            Event::Stop(result) => {
+        let frame = tokio::select! {
+            result = &mut signal, if closing_code.is_none() => {
                 result?;
                 Some(Frame::close(CloseCode::Normal, ""))
             }
-            Event::Deadline => {
+            _ = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 ensure!(
                     closing_code.is_none(),
                     "timed out waiting for peer close frame"
                 );
                 Some(Frame::close(CloseCode::Normal, ""))
             }
-            Event::Frame(received) => {
+            received = ws.next_frame() => {
                 let frame = received.context("receive frame")?;
                 args.display(&frame, &mut output)?;
                 if frame.opcode() == OpCode::Close {
@@ -226,7 +218,7 @@ where
                 }
                 None
             }
-            Event::Input(event) => match event {
+            event = input.recv(), if !input_done => match event {
                 Some(Input::Line(line)) => args.parse(&line)?,
                 Some(Input::Frame(frame)) => Some(frame),
                 Some(Input::Error(err)) => return Err(err).context("read stdin"),
