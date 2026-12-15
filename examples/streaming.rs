@@ -13,10 +13,12 @@
 //! prefer the high-level `futures::StreamExt::split()` which handles protocol details
 //! automatically.
 
+mod common;
+
 use futures::{SinkExt, StreamExt};
 use std::fs::File;
 use std::io::Write;
-use yawc::{Frame, OpCode, Options, WebSocket};
+use yawc::{OpCode, Options, WebSocket};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -85,94 +87,33 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Server that sends a large message as fragments
 async fn run_server() -> yawc::Result<()> {
-    use http_body_util::Empty;
-    use hyper::{
-        body::{Bytes, Incoming},
-        server::conn::http1,
-        service::service_fn,
-        Request, Response,
-    };
     use tokio::net::TcpListener;
-
-    async fn handle_client(fut: yawc::UpgradeFut) -> yawc::Result<()> {
-        let ws = fut.await?;
-        let mut stream = ws.into_streaming();
-
-        log::info!("[Server] Ssending fragmented message");
-
-        // Generate large text to send in fragments
-        let large_text = generate_large_text();
-        let fragment_size = 4096;
-        let total_chunks = large_text.len().div_ceil(fragment_size);
-
-        log::info!("[Server] Sending {} fragments", total_chunks);
-
-        // Send fragments one by one using the high-level API
-        for (i, chunk) in large_text.as_bytes().chunks(fragment_size).enumerate() {
-            let chunk = chunk.to_vec();
-
-            let is_first = i == 0;
-            let is_last = i == total_chunks - 1;
-
-            let frame = if is_first {
-                Frame::text(chunk).with_fin(is_last)
-            } else if is_last {
-                Frame::continuation(chunk)
-            } else {
-                Frame::continuation(chunk).with_fin(false)
-            };
-
-            stream.send(frame).await?;
-
-            // Simulate network delay
-            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-        }
-
-        log::info!("[Server] All fragments sent");
-
-        Ok(())
-    }
-
-    async fn server_upgrade(mut req: Request<Incoming>) -> yawc::Result<Response<Empty<Bytes>>> {
-        let (response, fut) =
-            WebSocket::upgrade_with_options(&mut req, Options::default().with_high_compression())?;
-
-        tokio::task::spawn(async move {
-            if let Err(e) = handle_client(fut).await {
-                log::error!("Error in websocket connection: {}", e);
-            }
-        });
-
-        Ok(response)
-    }
 
     let listener = TcpListener::bind("0.0.0.0:9004").await?;
 
-    loop {
-        let (stream, _) = listener.accept().await?;
-
-        tokio::spawn(async move {
-            let io = hyper_util::rt::TokioIo::new(stream);
-            let conn_fut = http1::Builder::new()
-                .serve_connection(io, service_fn(server_upgrade))
-                .with_upgrades();
-            if let Err(e) = conn_fut.await {
-                log::error!("Error serving connection: {:?}", e);
-            }
-        });
-    }
+    common::serve(listener, handle_client).await
 }
 
-/// Generate a large text document
-fn generate_large_text() -> String {
-    let paragraph = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod \
-        tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis \
-        nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis \
-        aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat \
-        nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui \
-        officia deserunt mollit anim id est laborum. ";
+async fn handle_client(fut: yawc::UpgradeFut) -> yawc::Result<()> {
+    let ws = fut.await?;
+    let mut stream = ws.into_streaming();
 
-    paragraph.repeat(200)
+    log::info!("[Server] Ssending fragmented message");
+
+    // Generate large text to send in fragments
+    let large_text = common::generate_large_text();
+    let fragments = common::fragments(&large_text, 4096);
+    log::info!("[Server] Sending {} fragments", fragments.len());
+
+    for frame in fragments {
+        stream.send(frame).await?;
+
+        // Simulate network delay
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    }
+
+    log::info!("[Server] All fragments sent");
+
+    Ok(())
 }
