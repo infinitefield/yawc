@@ -146,22 +146,16 @@ struct AppState {
     upstream: UnboundedSender<Subscription>,
 }
 
-impl AppState {
-    pub fn new(upstream: UnboundedSender<Subscription>) -> Self {
-        Self {
-            topics: Default::default(),
-            upstream,
-        }
-    }
-}
-
 /// Initializes and starts the WebSocket server
 async fn server() -> io::Result<()> {
     // Channel for communicating with upstream connection
     let (tx, rx) = unbounded_channel();
 
     // Initialize shared application state
-    let state = Arc::new(AppState::new(tx));
+    let state = Arc::new(AppState {
+        topics: Default::default(),
+        upstream: tx,
+    });
     let router = Router::new()
         .route("/ws", get(on_websocket))
         .with_state(Arc::clone(&state));

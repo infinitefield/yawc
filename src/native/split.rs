@@ -1,140 +1,38 @@
-//! Split read/write halves for WebSocket connections.
+//! Read and write halves of a WebSocket connection.
 //!
-//! # Architecture Layer: Fragment Assembly
+//! [`ReadHalf`] and [`WriteHalf`] keep the per-direction protocol state that sits between
+//! the codec and [`Streaming`](super::streaming::Streaming). They do no I/O of their own:
+//! every call takes the framed stream to read from or write to. Fragment assembly,
+//! compression and automatic control frame replies happen in the layers above.
 //!
-//! This module implements the **middle layer** of the WebSocket processing stack,
-//! sitting between the codec layer and the WebSocket layer. Its primary responsibility
-//! is **fragment assembly** according to RFC 6455.
-//!
-//! ## ReadHalf Responsibilities
-//!
-//! [`ReadHalf`] handles fragmented message assembly:
-//!
-//! - **Fragment accumulation**: Collects continuation frames into complete messages
-//! - **State tracking**: Maintains fragment state (opcode, compression flag, accumulated data)
-//! - **Fragment timeout**: Enforces timeouts on incomplete fragmented messages
-//! - **Size limits**: Enforces maximum message size after assembly
-//! - **Masking removal**: Removes frame masks to prevent accidental echo
-//!
-//! ## What ReadHalf Does NOT Handle
-//!
-//! - **Frame decoding**: Handled by [`Codec`](crate::codec::Codec)
-//! - **Decompression**: Handled by [`WebSocket`](crate::WebSocket)
-//! - **UTF-8 validation**: Handled by [`WebSocket`](crate::WebSocket)
-//!
-//! ## Data Flow Example
-//!
-//! **Receiving a fragmented message:**
-//!
-//! ```text
-//! Codec → ReadHalf:
-//!   Frame(OpCode::Text, FIN=0, "Hello")
-//!     → ReadHalf: Start accumulating, return None
-//!
-//!   Frame(OpCode::Continuation, FIN=0, " Wor")
-//!     → ReadHalf: Continue accumulating, return None
-//!
-//!   Frame(OpCode::Continuation, FIN=1, "ld!")
-//!     → ReadHalf: Assemble complete message
-//!     → Returns Frame(OpCode::Text, FIN=1, "Hello World!")
-//! ```
-//!
-//! ## WriteHalf Responsibilities
-//!
-//! [`WriteHalf`] handles frame transmission with compression support:
-//!
-//! - **Compression**: Compresses frames when permessage-deflate is enabled
-//! - **Masking**: Applies masks to client frames (required by RFC 6455)
-//! - **Connection closure**: Manages graceful WebSocket closure protocol
-//!
-//! # Sans-IO Design
-//!
-//! This module implements a **sans-io** (I/O-free) design pattern where the protocol logic
-//! is completely separated from the I/O operations.
-//!
-//! ## Benefits
-//!
-//! 1. **Testability**: Protocol logic can be tested without actual network I/O
-//! 2. **Transport Agnostic**: Works with TCP, Unix sockets, in-memory buffers, or custom transports
-//! 3. **Flexibility**: Users can implement custom flow control and buffering strategies
-//! 4. **Performance**: Enables zero-copy optimizations in user code
-//!
-//! # Thread Safety Through `split()`
-//!
-//! WebSocket connections can be split into separate read and write halves for concurrent
-//! operation. This is achieved through the `split()` method on `WebSocket`:
-//!
-//! ## Using `futures::StreamExt::split()` (Recommended)
+//! To read and write from separate tasks, split the [`WebSocket`](super::WebSocket) with
+//! `futures::StreamExt::split` instead, which keeps all protocol handling:
 //!
 //! ```no_run
-//! use futures::{StreamExt, SinkExt};
-//! use yawc::{WebSocket, Frame};
+//! use futures::{SinkExt, StreamExt};
+//! use yawc::{Frame, WebSocket};
 //!
 //! # async fn example() -> yawc::Result<()> {
 //! let ws = WebSocket::connect("wss://example.com".parse()?).await?;
-//!
-//! // Split into read and write halves
 //! let (mut write, mut read) = ws.split();
 //!
-//! // Spawn a task to read messages
 //! tokio::spawn(async move {
 //!     while let Some(frame) = read.next().await {
 //!         println!("Received: {:?}", frame.opcode());
 //!     }
 //! });
 //!
-//! // Write from the main task
 //! write.send(Frame::text("Hello!")).await?;
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! ## Thread Safety Guarantees
-//!
-//! 1. **No Shared Mutable State**: Read and write halves operate independently with no
-//!    shared mutable state between them.
-//!
-//! 2. **Borrowing Rules**: Rust's ownership system ensures only one task can access each
-//!    half at a time, preventing data races at compile time.
-//!
-//! 3. **Send + Sync**: Both halves implement `Send`, allowing them to be moved across
-//!    thread boundaries safely.
-//!
-//! 4. **Protocol Correctness**: Each half maintains its own protocol state (fragmentation,
-//!    compression windows) ensuring WebSocket protocol correctness even with concurrent
-//!    read/write operations.
-//!
-//! ## Low-Level `split_stream()` (Advanced)
-//!
-//! For advanced use cases requiring direct access to the underlying stream and protocol
-//! handlers, use the unsafe `split_stream()` method:
-//!
-//! ```no_run
-//! # use yawc::WebSocket;
-//! # async fn example() -> yawc::Result<()> {
-//! let ws = WebSocket::connect("wss://example.com".parse()?).await?;
-//!
-//! // SAFETY: User must ensure the stream is not used after splitting
-//! let (mut stream, mut read_half, mut write_half) = unsafe { ws.split_stream() };
-//!
-//! // Manual protocol handling required
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! **Warning**: This is unsafe because it requires manual protocol handling. Users must:
-//! - Correctly handle control frames (Ping, Pong, Close)
-//! - Maintain proper message ordering
-//! - Handle compression state correctly
-//!
-//! Prefer `futures::StreamExt::split()` unless you have specific low-level requirements.
 
 use std::{
     future::poll_fn,
     task::{ready, Context, Poll},
 };
 
-use futures_util::{Sink, SinkExt, Stream};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 
 use crate::{
     close::CloseCode,
@@ -144,25 +42,17 @@ use crate::{
 
 // ================ ReadHalf ====================
 
-/// The read half of a WebSocket connection, responsible for receiving and processing incoming messages.
+/// The read half of a WebSocket connection.
 ///
-/// [`ReadHalf`] follows a sans-io design, meaning it does not handle I/O operations directly.
-/// Instead, the user must provide a [`futures::Stream`](https://docs.rs/futures/latest/futures/stream/trait.Stream.html)
-/// of frames on each function call. This allows the ReadHalf to be I/O agnostic and work with any underlying transport.
+/// It reads frames from the stream passed to each call. It removes their masks and marks
+/// every fragment of a compressed message as compressed, but does not decompress or
+/// reassemble them, and does not answer Ping or Close frames. After a [`OpCode::Close`]
+/// frame, or once the stream ends, every read returns [`WebSocketError::ConnectionClosed`].
 ///
-/// [`ReadHalf`] handles decompression and message fragmentation but does not manage WebSocket control frames.
-/// Users are responsible for handling frames with [`OpCode::Ping`], [`OpCode::Pong`], and [`OpCode::Close`] codes.
+/// Most code should not use it directly: [`futures::StreamExt::split`] on a
+/// [`WebSocket`](super::WebSocket) splits it while keeping all protocol handling.
 ///
-/// After a [`OpCode::Close`] frame is received, the [`ReadHalf`] will no longer accept reads and will
-/// return a [`WebSocketError::ConnectionClosed`] error for all subsequent read attempts.
-///
-/// # Warning
-///
-/// In most cases, you should **not** use [`ReadHalf`] directly. Instead, use
-/// [`futures::StreamExt::split`](https://docs.rs/futures/latest/futures/stream/trait.StreamExt.html#method.split)
-/// on the [`WebSocket`](super::WebSocket) to obtain a stream split that maintains all WebSocket protocol handling.
-/// Direct use of [`ReadHalf`] bypasses important protocol management like automatic control frame handling.
-///
+/// [`futures::StreamExt::split`]: https://docs.rs/futures/latest/futures/stream/trait.StreamExt.html#method.split
 ///
 /// # Example
 /// ```no_run
@@ -189,7 +79,7 @@ use crate::{
 /// ```
 pub struct ReadHalf {
     /// This flag is true when the first message is NOT FIN and RSV1 is set.
-    pub(super) compressed_stream: bool,
+    compressed_stream: bool,
     /// Indicates if the connection has been closed.
     pub(super) is_closed: bool,
 }
@@ -202,97 +92,42 @@ impl ReadHalf {
         }
     }
 
-    /// Polls the WebSocket stream for the next frame, managing frame processing and protocol compliance.
+    /// Polls `stream` for the next frame.
     ///
-    /// This method continuously polls the stream until one of three conditions is met:
-    /// 1. A complete message frame is ready
-    /// 2. An error occurs during frame processing
-    /// 3. The WebSocket connection is closed
-    ///
-    /// # Message Types
-    ///
-    /// ## Data Frames
-    /// Text and binary frames are processed according to the WebSocket protocol:
-    /// - Complete frames are returned immediately
-    /// - Fragmented frames are accumulated until the final fragment arrives
-    /// - All fragments are validated for proper sequencing
-    ///
-    /// ## Control Frames
-    /// Ping, Pong and Close frames receive special handling:
-    /// - Always processed immediately when received
-    /// - Never fragmented according to protocol
-    /// - Close frames set internal closed state
-    ///
-    /// # Parameters
-    /// - `stream`: The WebSocket stream to poll frames from
-    /// - `cx`: Task context for asynchronous polling
-    ///
-    /// # Returns
-    /// - `Poll::Ready(Ok(Frame))`: A complete frame was successfully received
-    /// - `Poll::Ready(Err(WebSocketError))`: An error occurred during frame processing
-    /// - `Poll::Pending`: More data needed to complete current frame
-    ///
-    /// On connection closure (receiving Close frame or stream end),
-    /// returns `Poll::Ready(Err(WebSocketError::ConnectionClosed))`.
+    /// Errors from `stream` are returned as they are. A Close frame is returned like any
+    /// other, and after it, or once `stream` ends, this returns
+    /// `Poll::Ready(Err(WebSocketError::ConnectionClosed))`.
     pub fn poll_frame<S>(&mut self, stream: &mut S, cx: &mut Context<'_>) -> Poll<Result<Frame>>
     where
         S: Stream<Item = Result<Frame>> + Unpin,
     {
-        use futures_util::StreamExt;
-
         if self.is_closed {
             return Poll::Ready(Err(WebSocketError::ConnectionClosed));
         }
 
-        let frame = ready!(stream.poll_next_unpin(cx));
-        let res = match frame {
-            Some(res) => res,
-            None => {
-                self.is_closed = true;
-                return Poll::Ready(Err(WebSocketError::ConnectionClosed));
-            }
+        let Some(res) = ready!(stream.poll_next_unpin(cx)) else {
+            self.is_closed = true;
+            return Poll::Ready(Err(WebSocketError::ConnectionClosed));
         };
+        let mut frame = res?;
 
-        match res {
-            Ok(mut frame) => {
-                #[cfg(test)]
-                println!(
-                    "<<Incoming<< OpCode={:?} Fin={} Payload={}",
-                    frame.opcode,
-                    frame.fin,
-                    frame.payload.len()
-                );
-
-                // Remove mask immediately
-                frame.mask = None;
-
-                // Mark connection as closed if we receive a close frame
-                if frame.opcode == OpCode::Close {
-                    // don't do `self.is_closed = frame.opcode == OpCode::Close`
-                    self.is_closed = true;
-                }
-
-                // the frame is considered compressed if it is compressed (of course)
-                // OR it's not a control frame and it's within a compressed frame.
-                frame.is_compressed =
-                    frame.is_compressed || (!frame.opcode.is_control() && self.compressed_stream);
-
-                // If the ocde is Text or Binary, and it is the first of a compressed sequence of fragmented frames
-                if (frame.opcode == OpCode::Text || frame.opcode == OpCode::Binary)
-                    && !frame.is_fin()
-                    && frame.is_compressed
-                {
-                    self.compressed_stream = true;
-                }
-                // If the continuation frame is the last.
-                if (frame.opcode == OpCode::Continuation) && frame.is_fin() {
-                    self.compressed_stream = false;
-                }
-
-                Poll::Ready(Ok(frame))
-            }
-            Err(err) => Poll::Ready(Err(err)),
+        frame.mask = None;
+        if frame.opcode == OpCode::Close {
+            self.is_closed = true;
         }
+
+        if !frame.opcode.is_control() {
+            frame.is_compressed |= self.compressed_stream;
+            match frame.opcode {
+                OpCode::Text | OpCode::Binary if !frame.fin => {
+                    self.compressed_stream = frame.is_compressed
+                }
+                OpCode::Continuation if frame.fin => self.compressed_stream = false,
+                _ => {}
+            }
+        }
+
+        Poll::Ready(Ok(frame))
     }
 
     /// Convenience method to read the next frame from the stream.
@@ -325,9 +160,12 @@ impl ReadHalf {
 
 // ================ WriteHalf ====================
 
-/// Write half of the WebSocket connection.
+/// The write half of a WebSocket connection.
 ///
-/// Keeps track of the sender's state.
+/// It sends frames to the stream passed to each call and tracks whether a fragmented
+/// message is in progress and whether a Close frame has been sent. It does not compress
+/// or mask frames: [`Streaming`](super::streaming::Streaming) compresses them and the
+/// codec masks them.
 pub struct WriteHalf {
     // Whether the user is streaming frames or not.
     //
@@ -336,17 +174,9 @@ pub struct WriteHalf {
     close_state: Option<CloseState>,
 }
 
-/// Represents the various states involved in gracefully closing a WebSocket connection.
-///
-/// The `CloseState` enum defines the sequential steps taken to close the WebSocket connection:
-///
-/// - `Sending(Frame)`: The WebSocket is in the process of sending an `OpCode::Close` frame to the peer.
-/// - `Flushing`: The `Close` frame has been sent, and the connection is now flushing any remaining data.
-/// - `Closing`: The WebSocket is closing the underlying stream, ensuring all resources are properly released.
-/// - `Done`: The connection is fully closed, and no further actions are required.
+/// The steps of closing a WebSocket connection, after its `Close` frame has been sent.
+/// `None` in [`WriteHalf`] means no `Close` frame has been sent yet.
 enum CloseState {
-    /// The WebSocket is sending the `Close` frame to signal the end of the connection.
-    Sending(Frame),
     /// The WebSocket is flushing the remaining data after the `Close` frame has been sent.
     Flushing,
     /// The WebSocket is in the process of closing the underlying network stream.
@@ -363,13 +193,10 @@ impl WriteHalf {
         }
     }
 
-    /// Whether a `Close` frame has gone out on this half. A `Close` still waiting in
-    /// `CloseState::Sending` does not count: its `close()` may be dropped before it is sent.
+    /// Whether a `Close` frame has gone out on this half. A `close()` still waiting to send
+    /// its `Close` frame does not count: it may be dropped before it is sent.
     pub(super) fn close_sent(&self) -> bool {
-        matches!(
-            self.close_state,
-            Some(CloseState::Flushing | CloseState::Closing | CloseState::Done)
-        )
+        self.close_state.is_some()
     }
 
     /// Polls the readiness of the `WriteHalf` to send a new frame.
@@ -396,30 +223,10 @@ impl WriteHalf {
         stream.poll_ready_unpin(cx)
     }
 
-    /// Begins sending a frame through the `WriteHalf`.
+    /// Starts sending `frame` on `stream`, without waiting for it to be written.
     ///
-    /// This method takes a Frame representing the frame to be sent and prepares it for
-    /// transmission according to the WebSocket protocol rules:
-    ///
-    /// - For non-control frames with compression enabled, the payload is compressed
-    /// - For client connections, the frame is automatically masked per protocol requirements
-    /// - Close frames trigger a state change to handle connection shutdown
-    ///
-    /// The method handles frame preparation but does not wait for the actual transmission to complete.
-    /// The prepared frame is queued for sending in the underlying stream.
-    ///
-    /// # Parameters
-    /// - `stream`: The WebSocket sink that will transmit the frame
-    /// - `view`: A Frame containing the frame payload and metadata
-    ///
-    /// # Returns
-    /// - `Ok(())` if the frame was successfully prepared and queued
-    /// - `Err(WebSocketError)` if frame preparation or queueing failed
-    ///
-    /// # Protocol Details
-    /// - Non-control frames are compressed if compression is enabled
-    /// - Client frames are masked per WebSocket protocol requirement
-    /// - Close frames transition the connection to closing state
+    /// A Close frame marks the close as sent, so [`poll_close`](Self::poll_close) does not
+    /// send another.
     pub fn start_send<S>(&mut self, stream: &mut S, frame: Frame) -> Result<()>
     where
         S: Sink<Frame, Error = WebSocketError> + Unpin,
@@ -436,19 +243,7 @@ impl WriteHalf {
             self.streaming = !frame.is_fin();
         }
 
-        #[cfg(test)]
-        println!(
-            ">>Outgoing>> OpCode={:?} Fin={} Payload={}",
-            frame.opcode,
-            frame.fin,
-            frame.payload.len()
-        );
-
-        // Send directly to the underlying stream (fragmentation happens in WebSocket layer now)
-        use futures_util::SinkExt;
-        stream.start_send_unpin(frame)?;
-
-        Ok(())
+        stream.start_send_unpin(frame)
     }
 
     /// Polls to flush all pending frames in the `WriteHalf`.
@@ -466,15 +261,13 @@ impl WriteHalf {
     where
         S: Sink<Frame, Error = WebSocketError> + Unpin,
     {
-        // Just flush the underlying stream (no queue to drain anymore)
-        use futures_util::SinkExt;
         stream.poll_flush_unpin(cx)
     }
 
     /// Polls the connection to close the [`WriteHalf`] by initiating a graceful shutdown.
     ///
     /// The `poll_close` function guides the closure process through several stages:
-    /// 1. **Sending**: Sends a `Close` frame to the peer.
+    /// 1. **Sending**: Sends a `Close` frame with [`CloseCode::Normal`], unless one was sent already.
     /// 2. **Flushing**: Ensures the `Close` frame and any pending frames are fully flushed.
     /// 3. **Closing**: Closes the underlying network stream once the frames are flushed.
     /// 4. **Done**: Marks the connection as closed.
@@ -495,16 +288,11 @@ impl WriteHalf {
         loop {
             match self.close_state.take() {
                 None => {
-                    let frame = Frame::close(CloseCode::Normal, []);
-                    self.close_state = Some(CloseState::Sending(frame));
-                }
-                Some(CloseState::Sending(frame)) => {
                     if stream.poll_ready_unpin(cx).is_pending() {
-                        self.close_state = Some(CloseState::Sending(frame));
                         break Poll::Pending;
                     }
 
-                    stream.start_send_unpin(frame)?;
+                    stream.start_send_unpin(Frame::close(CloseCode::Normal, []))?;
 
                     self.close_state = Some(CloseState::Flushing);
                 }

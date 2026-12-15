@@ -1,25 +1,71 @@
 //! WebSocket upgrade handling for server-side connections.
 
 use std::{
+    borrow::BorrowMut,
     pin::Pin,
-    task::{Context, Poll},
+    task::{ready, Context, Poll},
 };
-
-use hyper_util::rt::TokioIo;
-use pin_project_lite::pin_project;
-use sha1::{Digest, Sha1};
 
 use bytes::Bytes;
-
-use super::{HttpStream, Negotiation, Role, WebSocket};
-
-#[cfg(feature = "axum")]
-use {
-    super::Options,
-    crate::{compression::WebSocketExtensions, Result},
-    http_body_util::Empty,
-    hyper::{header, Response},
+use http_body_util::Empty;
+use hyper::{
+    header, http::Extensions, upgrade::OnUpgrade, HeaderMap, Method, Request, Response, StatusCode,
 };
+use hyper_util::rt::TokioIo;
+use pin_project_lite::pin_project;
+
+use super::{
+    handshake::sec_websocket_protocol, options::Negotiation, HttpStream, Options, Role, WebSocket,
+};
+use crate::{compression::WebSocketExtensions, Result, WebSocketError};
+
+/// Type alias for HTTP responses used during WebSocket upgrade.
+///
+/// This alias represents the HTTP response sent back to clients during a WebSocket handshake.
+/// It encapsulates a response with empty body content, which is standard for WebSocket upgrades
+/// as the connection transitions from HTTP to the WebSocket protocol after handshake completion.
+///
+/// Used in conjunction with the [`UpgradeResult`] type to provide the necessary response headers
+/// for protocol switching during the WebSocket handshake process.
+pub type HttpResponse = Response<Empty<Bytes>>;
+
+/// The result type returned by WebSocket upgrade operations.
+///
+/// This type represents the result of a server-side WebSocket upgrade attempt, containing:
+/// - An HTTP response with the appropriate WebSocket upgrade headers to send to the client
+/// - A future that will resolve to a WebSocket connection once the protocol switch is complete
+///
+/// Both components must be handled for a successful upgrade:
+/// 1. Send the HTTP response to the client
+/// 2. Await the future to obtain the WebSocket connection
+pub type UpgradeResult = Result<(HttpResponse, UpgradeFut)>;
+
+impl WebSocket<HttpStream> {
+    /// Upgrades an HTTP connection to a WebSocket one.
+    pub fn upgrade<B>(request: impl BorrowMut<Request<B>>) -> UpgradeResult {
+        Self::upgrade_with_options(request, Options::default())
+    }
+
+    /// Attempts to upgrade an incoming `hyper::Request` to a WebSocket connection with customizable options.
+    ///
+    /// Handles both the HTTP/1.1 `Upgrade` handshake and, with the `http2` feature, the
+    /// RFC 8441 extended CONNECT handshake. The protocol is picked from the request, so
+    /// the same handler serves both.
+    ///
+    /// Accepting extended CONNECT also requires calling `enable_connect_protocol()` on
+    /// the hyper HTTP/2 server builder. Without it hyper never delivers the request.
+    pub fn upgrade_with_options<B>(
+        mut request: impl BorrowMut<Request<B>>,
+        options: Options,
+    ) -> UpgradeResult {
+        let request = request.borrow_mut();
+
+        let accept = accept_for(request.method(), request.extensions(), request.headers())?;
+        let offers = WebSocketExtensions::offers(request.headers());
+
+        respond(accept, &offers, hyper::upgrade::on(request), &options)
+    }
+}
 
 /// Represents an incoming WebSocket upgrade request that can be converted into a WebSocket connection.
 ///
@@ -74,7 +120,7 @@ pub struct IncomingUpgrade {
 
     /// The Hyper upgrade future used to complete the protocol switch from HTTP to WebSocket.
     /// This handles the low-level protocol transition after handshake is complete.
-    on_upgrade: hyper::upgrade::OnUpgrade,
+    on_upgrade: OnUpgrade,
 
     /// The client's permessage-deflate offers, most preferred first.
     /// [`IncomingUpgrade::upgrade`] answers one of them once it knows the server's options.
@@ -131,34 +177,7 @@ impl IncomingUpgrade {
     /// - Per-message compression parameters are synchronized
     /// - Compression context is initialized after upgrade
     pub fn upgrade(self, options: Options) -> Result<(Response<Empty<Bytes>>, UpgradeFut)> {
-        // RFC 8441 answers 200 with no Upgrade, Connection or Accept headers; RFC 6455
-        // answers 101 with all three.
-        let builder = match self.key {
-            Some(key) => Response::builder()
-                .status(hyper::StatusCode::SWITCHING_PROTOCOLS)
-                .header(header::CONNECTION, "upgrade")
-                .header(header::UPGRADE, "websocket")
-                .header(header::SEC_WEBSOCKET_ACCEPT, key),
-            None => Response::builder().status(hyper::StatusCode::OK),
-        };
-
-        let extensions = WebSocketExtensions::agree(options.compression.as_ref(), &self.offers);
-
-        let builder = match extensions.as_ref() {
-            Some(offer) => builder.header(header::SEC_WEBSOCKET_EXTENSIONS, offer.to_string()),
-            None => builder,
-        };
-
-        let response = builder
-            .body(Empty::new())
-            .expect("bug: failed to build response");
-
-        let stream = UpgradeFut {
-            inner: self.on_upgrade,
-            negotiation: Some(Negotiation::new(extensions, &options, Role::Server)?),
-        };
-
-        Ok((response, stream))
+        respond(self.key, &self.offers, self.on_upgrade, &options)
     }
 }
 
@@ -206,38 +225,15 @@ where
         parts: &mut http::request::Parts,
         _state: &S,
     ) -> std::result::Result<Self, Self::Rejection> {
-        // RFC 8441 drops the key exchange, so only the HTTP/1.1 handshake requires one.
-        #[cfg(feature = "http2")]
-        let is_extended_connect =
-            super::http2::is_extended_connect(&parts.method, &parts.extensions);
-        #[cfg(not(feature = "http2"))]
-        let is_extended_connect = false;
-
-        let key = if is_extended_connect {
-            None
-        } else {
-            let key = parts
-                .headers
-                .get(header::SEC_WEBSOCKET_KEY)
-                .ok_or(http::StatusCode::BAD_REQUEST)?;
-            Some(sec_websocket_protocol(key.as_bytes()))
-        };
-
-        if parts
-            .headers
-            .get(header::SEC_WEBSOCKET_VERSION)
-            .map(|v| v.as_bytes())
-            != Some(b"13")
-        {
-            return Err(hyper::StatusCode::BAD_REQUEST);
-        }
+        let key = accept_for(&parts.method, &parts.extensions, &parts.headers)
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
 
         let offers = WebSocketExtensions::offers(&parts.headers);
 
         let on_upgrade = parts
             .extensions
-            .remove::<hyper::upgrade::OnUpgrade>()
-            .ok_or(hyper::StatusCode::BAD_REQUEST)?;
+            .remove::<OnUpgrade>()
+            .ok_or(StatusCode::BAD_REQUEST)?;
 
         Ok(Self {
             on_upgrade,
@@ -247,13 +243,73 @@ where
     }
 }
 
-pub(super) fn sec_websocket_protocol(key: &[u8]) -> String {
-    use base64::prelude::*;
-    let mut sha1 = Sha1::new();
-    sha1.update(key);
-    sha1.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"); // magic string
-    let result = sha1.finalize();
-    BASE64_STANDARD.encode(&result[..])
+/// Checks an opening request and returns the `Sec-WebSocket-Accept` value to answer with.
+///
+/// RFC 8441 drops the key exchange, so an extended CONNECT has none.
+#[cfg_attr(not(feature = "http2"), allow(unused_variables))]
+fn accept_for(
+    method: &Method,
+    extensions: &Extensions,
+    headers: &HeaderMap,
+) -> Result<Option<String>> {
+    #[cfg(feature = "http2")]
+    let is_extended_connect = super::http2::is_extended_connect(method, extensions);
+    #[cfg(not(feature = "http2"))]
+    let is_extended_connect = false;
+
+    let accept = if is_extended_connect {
+        None
+    } else {
+        let key = headers
+            .get(header::SEC_WEBSOCKET_KEY)
+            .ok_or(WebSocketError::MissingSecWebSocketKey)?;
+        Some(sec_websocket_protocol(key.as_bytes()))
+    };
+
+    if headers
+        .get(header::SEC_WEBSOCKET_VERSION)
+        .map(|v| v.as_bytes())
+        != Some(b"13")
+    {
+        return Err(WebSocketError::InvalidSecWebsocketVersion);
+    }
+
+    Ok(accept)
+}
+
+/// Builds the handshake response and the future that resolves to the WebSocket.
+fn respond(
+    accept: Option<String>,
+    offers: &[WebSocketExtensions],
+    on_upgrade: OnUpgrade,
+    options: &Options,
+) -> UpgradeResult {
+    // RFC 8441 answers 200 with no Upgrade, Connection or Accept headers; RFC 6455
+    // answers 101 with all three.
+    let builder = match accept {
+        Some(accept) => Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_ACCEPT, accept),
+        None => Response::builder().status(StatusCode::OK),
+    };
+
+    let extensions = WebSocketExtensions::agree(options.compression.as_ref(), offers);
+
+    let builder = match extensions.as_ref() {
+        Some(offer) => builder.header(header::SEC_WEBSOCKET_EXTENSIONS, offer.to_string()),
+        None => builder,
+    };
+
+    let response = builder.body(Empty::new())?;
+
+    let stream = UpgradeFut {
+        inner: on_upgrade,
+        negotiation: Some(Negotiation::new(extensions, options, Role::Server)?),
+    };
+
+    Ok((response, stream))
 }
 
 pin_project! {
@@ -308,8 +364,8 @@ pin_project! {
     #[derive(Debug)]
     pub struct UpgradeFut {
         #[pin]
-        pub(super) inner: hyper::upgrade::OnUpgrade,
-        pub(super) negotiation: Option<Negotiation>,
+        inner: OnUpgrade,
+        negotiation: Option<Negotiation>,
     }
 }
 
@@ -318,13 +374,12 @@ impl std::future::Future for UpgradeFut {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         let this = self.project();
-        let upgraded = match this.inner.poll(cx) {
-            Poll::Ready(x) => x,
-            Poll::Pending => return Poll::Pending,
+        let io = TokioIo::new(ready!(this.inner.poll(cx))?);
+        // Only a future polled again after it completed finds this empty, and hyper's
+        // upgrade future has already panicked by then.
+        let Some(negotiation) = this.negotiation.take() else {
+            return Poll::Pending;
         };
-
-        let io = TokioIo::new(upgraded?);
-        let negotiation = this.negotiation.take().unwrap();
 
         Poll::Ready(Ok(WebSocket::new(
             Role::Server,

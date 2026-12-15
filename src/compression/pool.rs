@@ -64,7 +64,6 @@ pub struct DeflatePool {
 }
 
 struct Shared {
-    capacity: usize,
     deflate: [ArrayQueue<Deflate>; WINDOW_SIZES],
     inflate: [ArrayQueue<Inflate>; WINDOW_SIZES],
 }
@@ -74,7 +73,6 @@ impl DeflatePool {
     pub fn new(capacity: usize) -> Self {
         let shared = (capacity > 0).then(|| {
             Arc::new(Shared {
-                capacity,
                 deflate: array::from_fn(|_| ArrayQueue::new(capacity)),
                 inflate: array::from_fn(|_| ArrayQueue::new(capacity)),
             })
@@ -117,26 +115,26 @@ impl DeflatePool {
 
 impl fmt::Debug for DeflatePool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let capacity = self.shared.as_ref().map_or(0, |shared| shared.capacity);
+        let capacity = self
+            .shared
+            .as_ref()
+            .map_or(0, |shared| shared.deflate[0].capacity());
         f.debug_struct("DeflatePool")
             .field("capacity", &capacity)
             .finish_non_exhaustive()
     }
 }
 
-/// The queue index for a window size. `None` means the default of 15 bits.
-#[cfg(feature = "zlib")]
+/// The queue index for a window size. `None` means the default of 15 bits, and
+/// without `zlib` there is only one queue.
 fn slot(window_bits: Option<u8>) -> usize {
-    let bits = window_bits.map_or(*WINDOW_BITS.end(), |bits| {
-        bits.clamp(*WINDOW_BITS.start(), *WINDOW_BITS.end())
-    });
+    if !cfg!(feature = "zlib") {
+        return 0;
+    }
+    let bits = window_bits
+        .unwrap_or(*WINDOW_BITS.end())
+        .clamp(*WINDOW_BITS.start(), *WINDOW_BITS.end());
     usize::from(bits - WINDOW_BITS.start())
-}
-
-/// The queue index for a window size. Without `zlib` there is only one.
-#[cfg(not(feature = "zlib"))]
-fn slot(_window_bits: Option<u8>) -> usize {
-    0
 }
 
 #[cfg(test)]
@@ -146,7 +144,7 @@ mod tests {
     use super::*;
     use crate::{
         compression::{CompressionConfig, WebSocketExtensions},
-        Role, WebSocketError,
+        DeflateOptions, Role, WebSocketError,
     };
 
     const NO_CONTEXT: &str =
@@ -154,14 +152,14 @@ mod tests {
 
     fn config(extensions: &str, pool: &DeflatePool) -> CompressionConfig {
         let extensions = WebSocketExtensions::from_str(extensions).unwrap();
-        CompressionConfig::resolve(
-            Some(&extensions),
-            Some(CompressionLevel::fast()),
-            Role::Server,
-        )
-        .unwrap()
-        .unwrap()
-        .with_pool(Some(pool.clone()))
+        let options = DeflateOptions {
+            level: CompressionLevel::fast(),
+            pool: Some(pool.clone()),
+            ..Default::default()
+        };
+        CompressionConfig::resolve(Some(&extensions), Some(&options), None, Role::Server)
+            .unwrap()
+            .unwrap()
     }
 
     fn idle_compressors(pool: &DeflatePool) -> usize {
@@ -264,9 +262,9 @@ mod tests {
     #[test]
     fn state_built_with_another_level_is_not_reused() {
         let pool = DeflatePool::new(4);
-        pool.put_deflate(None, Deflate::new(CompressionLevel::best()));
+        pool.put_deflate(None, Deflate::new(CompressionLevel::best(), None));
         assert!(pool.take_deflate(CompressionLevel::fast(), None).is_none());
-        pool.put_deflate(None, Deflate::new(CompressionLevel::fast()));
+        pool.put_deflate(None, Deflate::new(CompressionLevel::fast(), None));
         assert!(pool.take_deflate(CompressionLevel::fast(), None).is_some());
     }
 

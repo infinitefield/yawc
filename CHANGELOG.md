@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- `WebSocketError` gains `HttpBuildError`, returned when a request cannot be
+  built, for example from an invalid header on the caller's request builder.
+- Sending a frame with FIN unset through `WebSocket` while automatic
+  fragmentation is on returns `WebSocketError::InvalidFragment` instead of
+  panicking.
+- `WebSocketError` gains `MaskedFrame`. Exhaustive matches need an arm for it.
 - `Options` gains `retained_buffer_limit`. Struct literals that list every
   field need it or `..Default::default()`.
 
@@ -19,8 +25,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `size`, so large messages handled one at a time stop allocating. Default
   `None` keeps the previous behavior.
 
+### Changed
+
+- `Cargo.lock` is committed, so CI and contributors build with the dependency
+  versions the tests last passed with. Downstream crates are not affected.
+
 ### Fixed
 
+- Invalid request headers and missing hosts now return errors. An explicit
+  Host header still works with a hostless URL on an existing stream.
+- Builder setters after the first poll are ignored. Changing the HTTP version
+  after that poll returns an error when awaited.
+- The default read buffer limit saturates for large payload limits.
+- With `with_max_fragment_size`, closing a `WebSocket` sends queued fragments
+  before initiating Close. If Close is already underway, unsent fragments
+  are discarded.
+- With `with_max_fragment_size`, Ping, Pong and Close frames go out whole. A
+  control frame larger than the limit used to be split, which RFC 6455 forbids
+  and peers reject.
+- `with_max_fragment_size(0)` turns automatic fragmentation off. It used to
+  loop forever on the first message.
+- A client fails the connection with `WebSocketError::MaskedFrame` and queues
+  Close code 1002 when the server sends a masked frame, as RFC 6455 requires. It used
+  to accept the frame and hand back the payload still masked.
+- With the `smol` feature, HTTP/2 (RFC 8441) client handshakes no longer fail
+  with `DispatchGone`. hyper's HTTP/2 tasks were spawned with `tokio::spawn`,
+  which has no runtime to run on under smol.
 - A connection sends a Close frame before failing on a message that breaks the
   protocol across frames: a continuation frame with no message to continue, a
   new message before the previous one ends, an expired fragment timeout, or text

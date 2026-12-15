@@ -25,9 +25,12 @@ pub fn apply_mask(buf: &mut [u8], mask: [u8; 4]) {
     // Try SIMD implementations first for larger buffers
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     if buf.len() >= 256 && std::is_x86_feature_detected!("avx2") {
-        // SAFETY: The runtime check guarantees AVX2 support.
+        let len = buf.len();
+        let ptr = buf.as_mut_ptr();
+        // SAFETY: `ptr` covers `len` bytes and is used as both source and destination;
+        // the runtime check guarantees AVX2 support.
         unsafe {
-            return apply_mask_avx2(buf, mask);
+            return xor_avx2(ptr, ptr, len, mask);
         }
     }
 
@@ -101,14 +104,10 @@ pub fn apply_mask_fast64(buf: &mut [u8], mask: [u8; 4]) {
     apply_mask_fallback(prefix, mask);
 
     let head = prefix.len() & 3;
-    let mask_u64 = if head > 0 {
-        if cfg!(target_endian = "big") {
-            mask_u64.rotate_left(8 * head as u32)
-        } else {
-            mask_u64.rotate_right(8 * head as u32)
-        }
+    let mask_u64 = if cfg!(target_endian = "big") {
+        mask_u64.rotate_left(8 * head as u32)
     } else {
-        mask_u64
+        mask_u64.rotate_right(8 * head as u32)
     };
 
     for word in words.iter_mut() {
@@ -118,20 +117,11 @@ pub fn apply_mask_fast64(buf: &mut [u8], mask: [u8; 4]) {
     apply_mask_fallback(suffix, (mask_u64 as u32).to_ne_bytes());
 }
 
-/// AVX2-accelerated masking for x86_64 with 256-bit vectors.
+/// XORs `len` bytes from `src` with the mask into `dst`, using AVX2.
 ///
 /// # Safety
-/// Requires AVX2 support. Caller must ensure the CPU supports AVX2.
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-#[doc(hidden)]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn apply_mask_avx2(buf: &mut [u8], mask: [u8; 4]) {
-    let ptr = buf.as_mut_ptr();
-    xor_avx2(ptr, ptr, buf.len(), mask);
-}
-
-/// The pointers must cover `len` bytes and be identical or non-overlapping.
+/// The CPU must support AVX2. The pointers must cover `len` bytes and be identical or
+/// non-overlapping.
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2")]
 unsafe fn xor_avx2(src: *const u8, dst: *mut u8, len: usize, mask: [u8; 4]) {
@@ -169,16 +159,12 @@ unsafe fn xor_avx2(src: *const u8, dst: *mut u8, len: usize, mask: [u8; 4]) {
 /// # Safety
 /// Requires NEON support. Caller must ensure the CPU supports NEON.
 #[cfg(target_arch = "aarch64")]
-#[doc(hidden)]
 #[target_feature(enable = "neon")]
 #[inline]
 unsafe fn apply_mask_neon(buf: &mut [u8], mask: [u8; 4]) {
     use std::arch::aarch64::*;
 
     let len = buf.len();
-    if len < 16 {
-        return apply_mask_fast32(buf, mask);
-    }
 
     // Create 128-bit mask by repeating the 4-byte mask
     let mask_u32 = u32::from_ne_bytes(mask);
@@ -249,216 +235,111 @@ mod tests {
 
     #[test]
     #[wasm_bindgen_test::wasm_bindgen_test]
-    fn test_apply_mask() {
-        let mask = [0x6d, 0xb6, 0xb2, 0x80];
-        let unmasked = [
-            0xf3, 0x00, 0x01, 0x02, 0x03, 0x80, 0x81, 0x82, 0xff, 0xfe, 0x00, 0x17, 0x74, 0xf9,
-            0x12, 0x03,
+    fn test_apply_mask_known_outputs() {
+        let cases: [([u8; 4], &[u8], &[u8]); 6] = [
+            ([0x00; 4], b"Test data", b"Test data"),
+            (
+                [0xFF; 4],
+                &[0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77],
+                &[0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, 0x88],
+            ),
+            ([0x12, 0x34, 0x56, 0x78], &[], &[]),
+            ([0x12, 0x34, 0x56, 0x78], &[0xAB], &[0xAB ^ 0x12]),
+            (
+                [0x12, 0x34, 0x56, 0x78],
+                &[0xAB, 0xCD],
+                &[0xAB ^ 0x12, 0xCD ^ 0x34],
+            ),
+            (
+                [0x12, 0x34, 0x56, 0x78],
+                &[0xAB, 0xCD, 0xEF],
+                &[0xAB ^ 0x12, 0xCD ^ 0x34, 0xEF ^ 0x56],
+            ),
         ];
 
-        for data_len in 0..=unmasked.len() {
-            let unmasked = &unmasked[0..data_len];
-            // Check masking with different alignment.
-            for off in 0..=3 {
-                if unmasked.len() < off {
-                    continue;
+        for (mask, input, expected) in cases {
+            let mut data = input.to_vec();
+            apply_mask(&mut data, mask);
+            assert_eq!(data, expected);
+        }
+    }
+
+    #[test]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn test_apply_mask_twice_restores_input() {
+        let sentence = b"Hello, World! This is a test message with various lengths.".to_vec();
+        let counting: Vec<u8> = (0..20).collect();
+        let large: Vec<u8> = (0..10000).map(|i| (i % 256) as u8).collect();
+        let cases = [
+            ([0xAA, 0xBB, 0xCC, 0xDD], sentence, 0..1),
+            ([0xAA, 0xBB, 0xCC, 0xDD], counting, 0..4),
+            ([0x01, 0x02, 0x03, 0x04], large, 0..1),
+        ];
+
+        for (mask, buffer, offsets) in cases {
+            for offset in offsets {
+                let original = &buffer[offset..];
+                let mut copy = buffer.clone();
+                let data = &mut copy[offset..];
+
+                apply_mask(data, mask);
+                for (i, &byte) in data.iter().enumerate() {
+                    assert_eq!(
+                        byte,
+                        original[i] ^ mask[i % 4],
+                        "offset {offset}, index {i}"
+                    );
                 }
-                let mut masked = unmasked.to_vec();
-                apply_mask_fallback(&mut masked[off..], mask);
 
-                let mut masked_fast32 = unmasked.to_vec();
-                apply_mask_fast32(&mut masked_fast32[off..], mask);
-
-                let mut masked_fast64 = unmasked.to_vec();
-                apply_mask_fast64(&mut masked_fast64[off..], mask);
-
-                assert_eq!(masked, masked_fast32);
-                assert_eq!(masked, masked_fast64);
+                apply_mask(data, mask);
+                assert_eq!(data, original);
             }
-        }
-    }
-
-    #[test]
-    #[wasm_bindgen_test::wasm_bindgen_test]
-    fn test_mask_unmask_identity() {
-        // Test that applying mask twice returns original data
-        let mask = [0xAA, 0xBB, 0xCC, 0xDD];
-        let original = b"Hello, World! This is a test message with various lengths.";
-
-        let mut data = original.to_vec();
-        apply_mask(&mut data, mask);
-
-        // Data should be masked now
-        assert_ne!(&data[..], &original[..]);
-
-        // Apply mask again to unmask
-        apply_mask(&mut data, mask);
-
-        // Should be back to original
-        assert_eq!(&data[..], &original[..]);
-    }
-
-    #[test]
-    #[wasm_bindgen_test::wasm_bindgen_test]
-    fn test_mask_all_zeros() {
-        let mask = [0x00, 0x00, 0x00, 0x00];
-        let original = b"Test data";
-
-        let mut data = original.to_vec();
-        apply_mask(&mut data, mask);
-
-        // With zero mask, data should be unchanged
-        assert_eq!(&data[..], &original[..]);
-    }
-
-    #[test]
-    #[wasm_bindgen_test::wasm_bindgen_test]
-    fn test_mask_all_ones() {
-        let mask = [0xFF, 0xFF, 0xFF, 0xFF];
-        let original = vec![0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
-        let expected = vec![0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, 0x88];
-
-        let mut data = original.clone();
-        apply_mask(&mut data, mask);
-
-        assert_eq!(data, expected);
-    }
-
-    #[test]
-    #[wasm_bindgen_test::wasm_bindgen_test]
-    fn test_mask_edge_cases() {
-        let mask = [0x12, 0x34, 0x56, 0x78];
-
-        // Test empty buffer
-        let mut empty: Vec<u8> = vec![];
-        apply_mask(&mut empty, mask);
-        assert_eq!(empty.len(), 0);
-
-        // Test single byte
-        let mut single = vec![0xAB];
-        apply_mask(&mut single, mask);
-        assert_eq!(single, vec![0xAB ^ 0x12]);
-
-        // Test two bytes
-        let mut two = vec![0xAB, 0xCD];
-        apply_mask(&mut two, mask);
-        assert_eq!(two, vec![0xAB ^ 0x12, 0xCD ^ 0x34]);
-
-        // Test three bytes
-        let mut three = vec![0xAB, 0xCD, 0xEF];
-        apply_mask(&mut three, mask);
-        assert_eq!(three, vec![0xAB ^ 0x12, 0xCD ^ 0x34, 0xEF ^ 0x56]);
-    }
-
-    #[test]
-    #[wasm_bindgen_test::wasm_bindgen_test]
-    fn test_mask_large_buffer() {
-        // Test with a large buffer to exercise the word-aligned path
-        let mask = [0x01, 0x02, 0x03, 0x04];
-        let size = 10000;
-        let mut data: Vec<u8> = (0..size).map(|i| (i % 256) as u8).collect();
-        let original = data.clone();
-
-        apply_mask(&mut data, mask);
-
-        // Verify every byte is correctly masked
-        for (i, &byte) in data.iter().enumerate() {
-            let expected = original[i] ^ mask[i % 4];
-            assert_eq!(byte, expected, "Mismatch at index {}", i);
-        }
-    }
-
-    #[test]
-    #[wasm_bindgen_test::wasm_bindgen_test]
-    fn test_mask_alignment() {
-        // Test that masking works correctly with different alignments
-        let mask = [0xAA, 0xBB, 0xCC, 0xDD];
-
-        // Create a buffer with extra padding to test different alignments
-        let mut buffer = vec![0u8; 20];
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..buffer.len() {
-            buffer[i] = i as u8;
-        }
-
-        // Test masking at different offsets
-        for offset in 0..4 {
-            let mut test_buf = buffer.clone();
-            let original_slice = test_buf[offset..].to_vec();
-
-            apply_mask(&mut test_buf[offset..], mask);
-
-            // Verify masking is correct
-            for (i, &byte) in test_buf[offset..].iter().enumerate() {
-                let expected = original_slice[i] ^ mask[i % 4];
-                assert_eq!(byte, expected, "Alignment {} failed at index {}", offset, i);
-            }
-
-            // Verify double masking restores original
-            apply_mask(&mut test_buf[offset..], mask);
-            assert_eq!(&test_buf[offset..], &original_slice[..]);
         }
     }
 
     #[test]
     #[wasm_bindgen_test::wasm_bindgen_test]
     fn test_mask_fast_matches_fallback() {
-        // Comprehensive test that fast and fallback produce identical results
         let masks = [
             [0x00, 0x00, 0x00, 0x00],
             [0xFF, 0xFF, 0xFF, 0xFF],
             [0x12, 0x34, 0x56, 0x78],
             [0xAA, 0xBB, 0xCC, 0xDD],
             [0x01, 0x23, 0x45, 0x67],
+            [0x6d, 0xb6, 0xb2, 0x80],
+            [0x11, 0x22, 0x33, 0x44],
+        ];
+        let mixed = [
+            0xf3, 0x00, 0x01, 0x02, 0x03, 0x80, 0x81, 0x82, 0xff, 0xfe, 0x00, 0x17, 0x74, 0xf9,
+            0x12, 0x03,
         ];
 
         for mask in masks {
             for size in 0..=200 {
-                let data: Vec<u8> = (0..size).map(|i| (i * 7) as u8).collect();
+                let inputs = [
+                    (0..size).map(|i| (i * 7) as u8).collect::<Vec<u8>>(),
+                    mixed.iter().copied().cycle().take(size).collect(),
+                    vec![0xFF; size],
+                ];
+                for input in inputs {
+                    // Start at different offsets to vary alignment.
+                    for offset in 0..=size.min(3) {
+                        let mut fallback = input.clone();
+                        apply_mask_fallback(&mut fallback[offset..], mask);
+                        for (i, byte) in fallback[offset..].iter().enumerate() {
+                            assert_eq!(*byte, input[offset + i] ^ mask[i % 4]);
+                        }
 
-                let mut fallback_result = data.clone();
-                apply_mask_fallback(&mut fallback_result, mask);
+                        let mut fast32 = input.clone();
+                        apply_mask_fast32(&mut fast32[offset..], mask);
+                        assert_eq!(fallback, fast32, "fast32, mask {mask:?}, size {size}");
 
-                let mut fast32_result = data.clone();
-                apply_mask_fast32(&mut fast32_result, mask);
-
-                let mut fast64_result = data.clone();
-                apply_mask_fast64(&mut fast64_result, mask);
-
-                assert_eq!(
-                    fallback_result, fast32_result,
-                    "fast32 mismatch for mask {:?} with size {}",
-                    mask, size
-                );
-
-                assert_eq!(
-                    fallback_result, fast64_result,
-                    "fast64 mismatch for mask {:?} with size {}",
-                    mask, size
-                );
+                        let mut fast64 = input.clone();
+                        apply_mask_fast64(&mut fast64[offset..], mask);
+                        assert_eq!(fallback, fast64, "fast64, mask {mask:?}, size {size}");
+                    }
+                }
             }
-        }
-    }
-
-    #[test]
-    #[wasm_bindgen_test::wasm_bindgen_test]
-    fn test_mask_endianness() {
-        // Test that demonstrates endianness handling in fast path
-        let mask = [0x11, 0x22, 0x33, 0x44];
-        let data = vec![0xFF; 16]; // Nice aligned size
-
-        let mut fallback = data.clone();
-        apply_mask_fallback(&mut fallback, mask);
-
-        let mut fast = data.clone();
-        apply_mask_fast32(&mut fast, mask);
-
-        // Both should produce identical results regardless of endianness
-        assert_eq!(fallback, fast);
-
-        // Verify the pattern repeats correctly
-        for i in 0..fallback.len() {
-            assert_eq!(fallback[i], 0xFF ^ mask[i % 4]);
         }
     }
 }

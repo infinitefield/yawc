@@ -53,25 +53,107 @@ use std::{
     future::poll_fn,
     pin::Pin,
     sync::Arc,
-    task::{ready, Context, Poll},
+    task::{ready, Context, Poll, Waker},
 };
 
-use crate::{close::CloseCode, codec, frame::MAX_HEAD_SIZE, Negotiation, OpCode, Result, Role};
-
 use bytes::{Bytes, BytesMut};
-use futures_util::{Sink, Stream};
+use futures_util::{
+    task::{waker_ref, ArcWake, AtomicWaker},
+    Sink, Stream,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Framed, FramedParts};
 
+use crate::{
+    close::CloseCode,
+    codec::{self, Codec},
+    compression::{CompressionConfig, Compressor, Decompressor},
+    frame::MAX_HEAD_SIZE,
+    Frame, OpCode, ReadHalf, Result, Role, WebSocketError, WriteHalf,
+};
+
+use super::options::Negotiation;
+
+/// Type of context for wake operations in the WebSocket stream.
+///
+/// Used to distinguish between read and write operations when managing
+/// task waking in the WebSocket's asynchronous I/O operations.
+#[derive(Clone, Copy)]
+pub(super) enum ContextKind {
+    /// Indicates a read operation context
+    Read,
+    /// Indicates a write operation context
+    Write,
+}
+
+/// Manages separate wakers for read and write operations on the WebSocket stream.
+#[derive(Default)]
+struct WakeProxy {
+    /// Waker for read operations
+    read_waker: AtomicWaker,
+    /// Waker for write operations
+    write_waker: AtomicWaker,
+}
+
+impl ArcWake for WakeProxy {
+    fn wake_by_ref(this: &Arc<Self>) {
+        match (this.read_waker.take(), this.write_waker.take()) {
+            (Some(read), Some(write)) => {
+                // A single task may be waiting for both directions.
+                if !read.will_wake(&write) {
+                    write.wake();
+                }
+                read.wake();
+            }
+            (Some(waker), None) | (None, Some(waker)) => waker.wake(),
+            (None, None) => {}
+        }
+    }
+}
+
+impl WakeProxy {
+    #[inline]
+    fn set_waker(&self, kind: ContextKind, waker: &Waker) {
+        match kind {
+            ContextKind::Read => {
+                self.read_waker.register(waker);
+            }
+            ContextKind::Write => {
+                self.write_waker.register(waker);
+            }
+        }
+    }
+
+    /// Register only when an operation needs a wakeup, then recheck readiness.
+    #[inline]
+    fn poll_with_context<T>(
+        self: &Arc<Self>,
+        kind: ContextKind,
+        cx: &mut Context<'_>,
+        mut poll: impl FnMut(&mut Context<'_>) -> Poll<T>,
+    ) -> Poll<T> {
+        if let Poll::Ready(value) = self.with_context(&mut poll) {
+            return Poll::Ready(value);
+        }
+        self.set_waker(kind, cx.waker());
+        // A wake may have arrived before registration. Poll again so that readiness
+        // cannot be lost between the first poll and installing the caller's waker.
+        self.with_context(poll)
+    }
+
+    #[inline(always)]
+    fn with_context<F, R>(self: &Arc<Self>, f: F) -> R
+    where
+        F: FnOnce(&mut Context<'_>) -> R,
+    {
+        let waker = waker_ref(self);
+        let mut cx = Context::from_waker(&waker);
+        f(&mut cx)
+    }
+}
+
 /// The buffer size tokio-util starts `Framed` with, used when none is configured.
 const DEFAULT_BUFFER_CAPACITY: usize = 8 * 1024;
-
-use crate::{
-    codec::Codec,
-    compression::{Compressor, Decompressor},
-    native::{ContextKind, WakeProxy},
-    Frame, ReadHalf, WebSocketError, WriteHalf,
-};
 
 /// Low-level streaming WebSocket connection with manual fragment control.
 ///
@@ -187,7 +269,7 @@ impl<S> Streaming<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    pub(crate) fn new(role: Role, stream: S, read_buf: Bytes, negotiated: &Negotiation) -> Self {
+    pub(super) fn new(role: Role, stream: S, read_buf: Bytes, negotiated: &Negotiation) -> Self {
         let decoder = codec::Decoder::new(role, negotiated.max_payload_read);
         let encoder = codec::Encoder::new(role);
         let codec = Codec::from((decoder, encoder));
@@ -216,8 +298,14 @@ where
             wake_proxy: Arc::new(WakeProxy::default()),
             obligated_sends: VecDeque::new(),
             flush_sends: false,
-            deflate: negotiated.compressor(),
-            inflate: negotiated.decompressor(),
+            deflate: negotiated
+                .compression
+                .as_ref()
+                .map(CompressionConfig::compressor),
+            inflate: negotiated
+                .compression
+                .as_ref()
+                .map(CompressionConfig::decompressor),
             max_payload_read: negotiated.max_payload_read,
             compression_threshold: negotiated.compression_threshold,
             read_buffer_capacity: negotiated
@@ -284,7 +372,7 @@ where
         self.poll_next_frame_with_limit(cx, self.max_payload_read)
     }
 
-    pub(crate) fn poll_next_frame_with_limit(
+    pub(super) fn poll_next_frame_with_limit(
         &mut self,
         cx: &mut Context<'_>,
         max_read_buffer: usize,
@@ -305,21 +393,14 @@ where
                 self.on_frame(frame, max_read_buffer)
             })
         });
-        match res {
-            Poll::Ready(Ok(frame)) => Poll::Ready(Ok(frame)),
-            Poll::Ready(Err(WebSocketError::ConnectionClosed)) => {
+        match &res {
+            Poll::Pending | Poll::Ready(Err(WebSocketError::ConnectionClosed)) => {
                 ready!(self.poll_flush_obligated(ContextKind::Read, cx))?;
-                Poll::Ready(Err(WebSocketError::ConnectionClosed))
             }
-            Poll::Ready(Err(err)) => {
-                self.fail(&err);
-                Poll::Ready(Err(err))
-            }
-            Poll::Pending => {
-                ready!(self.poll_flush_obligated(ContextKind::Read, cx))?;
-                Poll::Pending
-            }
+            Poll::Ready(Err(err)) => self.fail(err),
+            Poll::Ready(Ok(_)) => {}
         }
+        res
     }
 
     /// Gives back the memory a frame larger than the read buffer made it grow to.
@@ -352,18 +433,11 @@ where
     }
 
     fn on_frame(&mut self, mut frame: Frame, max_read_buffer: usize) -> Result<Frame> {
-        #[cfg(test)]
-        println!(
-            "<<Compression<< OpCode={:?} Fin={} Payload={}",
-            frame.opcode,
-            frame.fin,
-            frame.payload.len()
-        );
-
         // Handle protocol control frames first
         match frame.opcode {
             OpCode::Ping => {
-                self.on_ping(&frame);
+                self.obligated_sends
+                    .push_back(Frame::pong(frame.payload.clone()));
                 return Ok(frame);
             }
             OpCode::Close => {
@@ -396,17 +470,14 @@ where
         Ok(frame)
     }
 
-    fn on_ping(&mut self, frame: &Frame) {
-        self.obligated_sends
-            .push_back(Frame::pong(frame.payload.clone()));
-    }
-
     fn on_close(&mut self, frame: &Frame) -> Result<()> {
         match frame.payload.len() {
             0 => {}
             1 => return Err(WebSocketError::InvalidCloseFrame),
             _ => {
-                let code = frame.close_code().expect("close code");
+                let Some(code) = frame.close_code() else {
+                    return Err(WebSocketError::InvalidCloseFrame);
+                };
                 let _ = frame.close_reason()?;
 
                 if !code.is_allowed() {
@@ -437,18 +508,18 @@ where
             WebSocketError::FrameTooLarge => CloseCode::Size,
             WebSocketError::InvalidUTF8 => CloseCode::Invalid,
             WebSocketError::InvalidOpCode(_) => CloseCode::Unsupported,
-            WebSocketError::ReservedBitsNotZero
-            | WebSocketError::ControlFrameFragmented
-            | WebSocketError::PingFrameTooLarge
-            | WebSocketError::InvalidFragment
-            | WebSocketError::InvalidCloseFrame
-            | WebSocketError::InvalidCloseCode
-            | WebSocketError::FragmentTimeout
-            | WebSocketError::InvalidContinuationFrame
-            | WebSocketError::CompressionNotSupported => CloseCode::Protocol,
+            err if err.is_protocol_error() => CloseCode::Protocol,
             _ => CloseCode::Error,
         };
         self.emit_close(Frame::close(code, err.to_string()));
+    }
+
+    pub(super) fn closing(&self) -> bool {
+        self.write_half.close_sent()
+            || self
+                .obligated_sends
+                .back()
+                .is_some_and(|frame| frame.opcode == OpCode::Close)
     }
 
     pub(super) fn poll_flush_obligated(
@@ -463,7 +534,9 @@ where
             while !self.obligated_sends.is_empty() {
                 ready!(self.write_half.poll_ready(&mut self.stream, cx))?;
 
-                let next = self.obligated_sends.pop_front().expect("obligated send");
+                let Some(next) = self.obligated_sends.pop_front() else {
+                    break;
+                };
                 // RFC 6455, Section 5.5.1: only an endpoint that has not sent a Close frame
                 // answers one.
                 if next.opcode == OpCode::Close && self.write_half.close_sent() {
@@ -490,11 +563,7 @@ where
     type Item = Frame;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        match ready!(this.poll_next_frame(cx)) {
-            Ok(ok) => Poll::Ready(Some(ok)),
-            Err(_) => Poll::Ready(None),
-        }
+        self.get_mut().poll_next_frame(cx).map(Result::ok)
     }
 }
 
@@ -504,10 +573,7 @@ where
 {
     type Error = WebSocketError;
 
-    fn poll_ready(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::result::Result<(), Self::Error>> {
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
         let this = self.get_mut();
         if this.obligated_sends.is_empty()
             && !this.flush_sends
@@ -522,16 +588,8 @@ where
             .with_context(|cx| this.write_half.poll_ready(&mut this.stream, cx))
     }
 
-    fn start_send(self: Pin<&mut Self>, mut item: Frame) -> std::result::Result<(), Self::Error> {
+    fn start_send(self: Pin<&mut Self>, mut item: Frame) -> Result<()> {
         let this = self.get_mut();
-
-        #[cfg(test)]
-        println!(
-            ">>Compression>> OpCode={:?} Fin={} Payload={}",
-            item.opcode,
-            item.fin,
-            item.payload.len()
-        );
 
         // A whole message in one frame may skip compression. A fragmented message
         // cannot, since RSV1 on its first frame covers every fragment.
@@ -562,10 +620,7 @@ where
         Ok(())
     }
 
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::result::Result<(), Self::Error>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
         let this = self.get_mut();
         this.wake_proxy.set_waker(ContextKind::Write, cx.waker());
         ready!(this
@@ -575,10 +630,7 @@ where
         Poll::Ready(Ok(()))
     }
 
-    fn poll_close(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::result::Result<(), Self::Error>> {
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
         let this = self.get_mut();
         this.wake_proxy.set_waker(ContextKind::Write, cx.waker());
         this.wake_proxy
@@ -596,14 +648,28 @@ fn set_capacity(buffer: &mut BytesMut, capacity: usize) {
 }
 
 #[cfg(test)]
-mod wake_tests {
+mod tests {
     use super::*;
     use crate::Options;
+    use futures_util::{FutureExt, SinkExt};
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
         task::{Wake, Waker},
     };
-    use tokio::io::{duplex, AsyncWriteExt};
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    /// A `Streaming` over one end of an in-memory pipe of `pipe_size` bytes, with
+    /// `read_buf` as bytes already read with the upgrade. Returns the other end too.
+    fn streaming(
+        role: Role,
+        options: &Options,
+        read_buf: Bytes,
+        pipe_size: usize,
+    ) -> (Streaming<DuplexStream>, DuplexStream) {
+        let negotiated = Negotiation::new(None, options, role).unwrap();
+        let (io, peer) = duplex(pipe_size);
+        (Streaming::new(role, io, read_buf, &negotiated), peer)
+    }
 
     #[derive(Default)]
     struct WakeCount(AtomicUsize);
@@ -620,13 +686,11 @@ mod wake_tests {
 
     #[tokio::test]
     async fn two_buffered_header_bytes_register_a_waker_when_payload_is_missing() {
-        let negotiated = Negotiation::new(None, &Options::default(), Role::Client).unwrap();
-        let (io, mut peer) = duplex(16);
-        let mut stream = Streaming::new(
+        let (mut stream, mut peer) = streaming(
             Role::Client,
-            io,
+            &Options::default(),
             Bytes::from_static(b"\x82\x03"),
-            &negotiated,
+            16,
         );
         let count = Arc::new(WakeCount::default());
         let waker = Waker::from(Arc::clone(&count));
@@ -644,24 +708,15 @@ mod wake_tests {
         assert_eq!(frame.opcode(), OpCode::Binary);
         assert_eq!(frame.payload().as_ref(), b"abc");
     }
-}
-
-#[cfg(test)]
-mod capacity_tests {
-    use super::*;
-    use crate::Options;
-    use tokio::io::duplex;
 
     #[tokio::test]
     async fn reservation_preserves_bytes_received_with_the_upgrade() {
         let options = Options::default().with_read_buffer_capacity(64 * 1024);
-        let negotiated = Negotiation::new(None, &options, Role::Client).unwrap();
-        let (io, _peer) = duplex(1);
-        let mut stream = Streaming::new(
+        let (mut stream, _peer) = streaming(
             Role::Client,
-            io,
+            &options,
             Bytes::from_static(b"\x82\x03abc"),
-            &negotiated,
+            1,
         );
         assert!(stream.stream.read_buffer().capacity() >= 64 * 1024);
         assert_eq!(
@@ -675,20 +730,16 @@ mod capacity_tests {
         let options = Options::default()
             .with_read_buffer_capacity(512)
             .with_write_buffer_capacity(256);
-        let negotiated = Negotiation::new(None, &options, Role::Client).unwrap();
-        let (io, _peer) = duplex(1);
-        let mut stream = Streaming::new(
+        let (mut stream, _peer) = streaming(
             Role::Client,
-            io,
+            &options,
             Bytes::from_static(b"\x82\x03abc"),
-            &negotiated,
+            1,
         );
         assert_eq!(stream.stream.read_buffer().capacity(), 512);
         assert_eq!(stream.stream.write_buffer().capacity(), 256);
         // The flush threshold stays at tokio-util's default, not the buffer size.
-        let default = Negotiation::new(None, &Options::default(), Role::Client).unwrap();
-        let (io, _peer) = duplex(1);
-        let default = Streaming::new(Role::Client, io, Bytes::new(), &default);
+        let (default, _peer) = streaming(Role::Client, &Options::default(), Bytes::new(), 1);
         assert_eq!(
             stream.stream.backpressure_boundary(),
             default.stream.backpressure_boundary()
@@ -704,13 +755,11 @@ mod capacity_tests {
         let options = Options::default()
             .with_read_buffer_capacity(64 * 1024)
             .with_max_payload_read(2);
-        let negotiated = Negotiation::new(None, &options, Role::Client).unwrap();
-        let (io, _peer) = duplex(1);
-        let mut stream = Streaming::new(
+        let (mut stream, _peer) = streaming(
             Role::Client,
-            io,
+            &options,
             Bytes::from_static(b"\x82\x03abc"),
-            &negotiated,
+            1,
         );
         assert!(matches!(
             stream.next_frame().await,
@@ -723,7 +772,6 @@ mod capacity_tests {
         let options = Options::default()
             .with_read_buffer_capacity(512)
             .with_retained_buffer_limit(1024);
-        let negotiated = Negotiation::new(None, &options, Role::Client).unwrap();
 
         let mut wire = BytesMut::new();
         let mut encoder = codec::Encoder::new(Role::Server);
@@ -736,8 +784,7 @@ mod capacity_tests {
         tokio_util::codec::Encoder::encode(&mut encoder, Frame::binary(vec![b'b'; 600]), &mut wire)
             .unwrap();
 
-        let (io, _peer) = duplex(1);
-        let mut stream = Streaming::new(Role::Client, io, wire.freeze(), &negotiated);
+        let (mut stream, _peer) = streaming(Role::Client, &options, wire.freeze(), 1);
 
         let first = stream.next_frame().await.unwrap();
         assert_eq!(first.payload().len(), 2048);
@@ -752,25 +799,15 @@ mod capacity_tests {
         // frame still causes the drained buffer to shrink back to read_buffer_capacity.
         assert_eq!(stream.stream.read_buffer().capacity(), 512);
     }
-}
-
-#[cfg(test)]
-mod close_tests {
-    use super::*;
-    use crate::Options;
-    use futures_util::{FutureExt, SinkExt};
-    use tokio::io::{duplex, AsyncReadExt};
 
     #[tokio::test]
     async fn close_reply_is_not_answered() {
-        let negotiated = Negotiation::new(None, &Options::default(), Role::Server).unwrap();
-        let (io, mut peer) = duplex(64);
         // The client's reply to our Close: code 1000, masked with a zero key.
-        let mut stream = Streaming::new(
+        let (mut stream, mut peer) = streaming(
             Role::Server,
-            io,
+            &Options::default(),
             Bytes::from_static(b"\x88\x82\x00\x00\x00\x00\x03\xe8"),
-            &negotiated,
+            64,
         );
 
         stream
@@ -792,14 +829,12 @@ mod close_tests {
 
     #[tokio::test]
     async fn close_is_answered_after_a_pending_close_is_dropped() {
-        let negotiated = Negotiation::new(None, &Options::default(), Role::Server).unwrap();
-        let (io, mut peer) = duplex(64);
         // The client's Close: code 1000, masked with a zero key.
-        let mut stream = Streaming::new(
+        let (mut stream, mut peer) = streaming(
             Role::Server,
-            io,
+            &Options::default(),
             Bytes::from_static(b"\x88\x82\x00\x00\x00\x00\x03\xe8"),
-            &negotiated,
+            64,
         );
 
         // Fill the write buffer past the backpressure boundary, so `close()` waits
@@ -827,5 +862,89 @@ mod close_tests {
         // The binary frame (10-byte header), then the reply to the client's Close.
         assert_eq!(sent.len(), 10 + 64 * 1024 + 4);
         assert_eq!(&sent[10 + 64 * 1024..], b"\x88\x02\x03\xe8");
+    }
+
+    #[test]
+    fn readiness_during_registration_is_rechecked() {
+        let proxy = Arc::new(WakeProxy::default());
+        let count = Arc::new(WakeCount::default());
+        let waker = Waker::from(count);
+        let mut cx = Context::from_waker(&waker);
+        for kind in [ContextKind::Read, ContextKind::Write] {
+            let mut ready = false;
+            assert_eq!(
+                proxy.poll_with_context(kind, &mut cx, |cx| {
+                    if ready {
+                        Poll::Ready(42)
+                    } else {
+                        ready = true;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                }),
+                Poll::Ready(42)
+            );
+        }
+    }
+
+    #[test]
+    fn pending_operations_wake_both_tasks() {
+        let proxy = Arc::new(WakeProxy::default());
+        let read = Arc::new(WakeCount::default());
+        let write = Arc::new(WakeCount::default());
+        for (kind, count) in [(ContextKind::Read, &read), (ContextKind::Write, &write)] {
+            let waker = Waker::from(Arc::clone(count));
+            let mut cx = Context::from_waker(&waker);
+            assert!(proxy
+                .poll_with_context(kind, &mut cx, |_| Poll::<()>::Pending)
+                .is_pending());
+        }
+        WakeProxy::wake_by_ref(&proxy);
+        assert_eq!(read.0.load(Ordering::Relaxed), 1);
+        assert_eq!(write.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_shared_task_is_woken_once_and_can_register_again() {
+        let proxy = Arc::new(WakeProxy::default());
+        let count = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&count));
+        for expected in 1..=3 {
+            proxy.set_waker(ContextKind::Read, &waker);
+            proxy.set_waker(ContextKind::Write, &waker);
+            WakeProxy::wake_by_ref(&proxy);
+            assert_eq!(count.0.load(Ordering::Relaxed), expected);
+            WakeProxy::wake_by_ref(&proxy);
+            assert_eq!(count.0.load(Ordering::Relaxed), expected);
+        }
+    }
+
+    #[test]
+    fn either_direction_can_wake_on_its_own() {
+        let proxy = Arc::new(WakeProxy::default());
+        for kind in [ContextKind::Read, ContextKind::Write] {
+            let count = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&count));
+            proxy.set_waker(kind, &waker);
+            WakeProxy::wake_by_ref(&proxy);
+            assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn a_new_pending_caller_replaces_the_previous_waker() {
+        let proxy = Arc::new(WakeProxy::default());
+        let old = Arc::new(WakeCount::default());
+        let new = Arc::new(WakeCount::default());
+        for count in [&old, &new] {
+            let waker = Waker::from(Arc::clone(count));
+            let mut cx = Context::from_waker(&waker);
+            assert!(proxy
+                .poll_with_context(ContextKind::Read, &mut cx, |_| Poll::<()>::Pending)
+                .is_pending());
+        }
+        WakeProxy::wake_by_ref(&proxy);
+        assert_eq!(old.0.load(Ordering::Relaxed), 0);
+        assert_eq!(new.0.load(Ordering::Relaxed), 1);
     }
 }

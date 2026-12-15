@@ -14,16 +14,12 @@
 //! cargo bench --bench connection_memory --features zlib
 //! CONNECTIONS=10000 cargo bench --bench connection_memory
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
     collections::VecDeque,
     env, fs,
     io::Result as IoResult,
     mem,
     pin::Pin,
-    sync::{
-        atomic::{AtomicIsize, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -32,53 +28,18 @@ use futures::{FutureExt, SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use yawc::{DeflatePool, Frame, OpCode, Options, Role, WebSocket};
 
-struct CountingAllocator;
-
-static LIVE: AtomicIsize = AtomicIsize::new(0);
-
-fn add_live(bytes: usize) {
-    LIVE.fetch_add(bytes as isize, Ordering::Relaxed);
-}
-
-fn sub_live(bytes: usize) {
-    LIVE.fetch_sub(bytes as isize, Ordering::Relaxed);
-}
-
-// SAFETY: Every operation delegates to System with the original pointer and layout.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        add_live(layout.size());
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        add_live(layout.size());
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        sub_live(layout.size());
-        add_live(size);
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        sub_live(layout.size());
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+// The counting allocator the allocation tests use.
+#[path = "../tests/common/mod.rs"]
+mod common;
+#[path = "../tests/common/payload.rs"]
+mod payload;
+use payload::large_payload;
 
 /// A small client request, shaped like a Nostr `REQ`.
 const REQUEST: &str = r#"["REQ","subscription-1",{"kinds":[1],"limit":10}]"#;
 /// A small server reply, shaped like a Nostr `EOSE`.
 const REPLY: &str = r#"["EOSE","subscription-1"]"#;
 const DEFAULT_CONNECTIONS: usize = 1_000;
-/// The size of the large message each side sends once, within the limits relays use.
-const LARGE_SIZE: usize = 256 * 1024;
-
 struct Mode {
     name: &'static str,
     extensions: Option<&'static str>,
@@ -87,52 +48,44 @@ struct Mode {
     pooled: bool,
 }
 
+const DEFLATE: Mode = Mode {
+    name: "deflate",
+    extensions: Some("permessage-deflate"),
+    compression_threshold: 0,
+    buffer_capacity: None,
+    pooled: false,
+};
+
+const NO_CONTEXT: Mode = Mode {
+    name: "deflate, no context takeover",
+    extensions: Some("permessage-deflate; server_no_context_takeover; client_no_context_takeover"),
+    ..DEFLATE
+};
+
 const MODES: [Mode; 6] = [
     Mode {
         name: "no compression",
         extensions: None,
-        compression_threshold: 0,
-        buffer_capacity: None,
-        pooled: false,
+        ..DEFLATE
     },
-    Mode {
-        name: "deflate",
-        extensions: Some("permessage-deflate"),
-        compression_threshold: 0,
-        buffer_capacity: None,
-        pooled: false,
-    },
-    Mode {
-        name: "deflate, no context takeover",
-        extensions: Some(
-            "permessage-deflate; server_no_context_takeover; client_no_context_takeover",
-        ),
-        compression_threshold: 0,
-        buffer_capacity: None,
-        pooled: false,
-    },
+    DEFLATE,
+    NO_CONTEXT,
     Mode {
         name: "deflate, threshold 64",
-        extensions: Some("permessage-deflate"),
         compression_threshold: 64,
-        buffer_capacity: None,
-        pooled: false,
+        ..DEFLATE
     },
     Mode {
         name: "deflate, threshold 64, 1 KiB",
-        extensions: Some("permessage-deflate"),
         compression_threshold: 64,
         buffer_capacity: Some(1024),
-        pooled: false,
+        ..DEFLATE
     },
     Mode {
         name: "no context takeover, pool, 1 KiB",
-        extensions: Some(
-            "permessage-deflate; server_no_context_takeover; client_no_context_takeover",
-        ),
-        compression_threshold: 0,
         buffer_capacity: Some(1024),
         pooled: true,
+        ..NO_CONTEXT
     },
 ];
 
@@ -222,20 +175,6 @@ fn options(mode: &Mode) -> Options {
     }
 }
 
-/// A large text payload that compresses about as well as JSON events do.
-fn large_payload() -> Bytes {
-    let mut state = 0x2545_f491_4f6c_dd1d_u64;
-    let text: String = (0..LARGE_SIZE / 16)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            format!("{:016x}", state)
-        })
-        .collect();
-    Bytes::from(text)
-}
-
 /// The bytes a client sends under `mode`, masked and compressed: first
 /// `REQUEST`, then `large`, one chunk per message.
 ///
@@ -276,7 +215,7 @@ struct Snapshot {
 impl Snapshot {
     fn take() -> Self {
         Self {
-            heap: LIVE.load(Ordering::Relaxed),
+            heap: common::live_bytes(),
             rss_kib: rss_anon_kib(),
         }
     }

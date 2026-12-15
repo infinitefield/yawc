@@ -6,6 +6,7 @@ use clap::Args as ClapArgs;
 use http_body_util::Empty;
 use hyper::{
     body::Bytes,
+    client::conn::http1::SendRequest,
     header::{self, HeaderMap, HeaderName, HeaderValue},
     Request, StatusCode,
 };
@@ -25,7 +26,7 @@ use tokio_rustls::{
     },
     TlsConnector,
 };
-use url::Url;
+use url::{Position, Url};
 use yawc::{Options, Role, WebSocket};
 
 trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -153,14 +154,9 @@ impl Config {
                 args.auth.is_none() && !headers.contains_key(header::AUTHORIZATION),
                 "specify authentication either in the URL or headers/--auth"
             );
-            let auth = format!(
-                "{}:{}",
-                decode(args.url.username())?,
-                decode(args.url.password().unwrap_or(""))?
-            );
             headers.insert(
                 header::AUTHORIZATION,
-                HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(auth)))?,
+                HeaderValue::from_str(&basic_auth(&args.url)?)?,
             );
             let _ = args.url.set_username("");
             let _ = args.url.set_password(None);
@@ -193,20 +189,21 @@ impl Config {
 
     async fn connect_inner(&self) -> anyhow::Result<Socket> {
         let mut url = self.args.url.clone();
-        let mut headers = self.headers.clone();
-        let mut use_override = true;
+        let mut use_overrides = true;
         for hop in 0..=self.args.max_redirects {
-            let io = self.dial(&url, use_override).await?;
+            let io = self.dial(&url, use_overrides).await?;
             let key = STANDARD.encode(rand::random::<[u8; 16]>());
             let mut request = Request::builder()
                 .method("GET")
-                .uri(&url[url::Position::BeforePath..url::Position::AfterQuery]);
-            *request.headers_mut().context("invalid request")? = headers.clone();
+                .uri(&url[Position::BeforePath..Position::AfterQuery]);
             let h = request.headers_mut().context("invalid request")?;
+            if use_overrides {
+                *h = self.headers.clone();
+            }
             if !h.contains_key(header::HOST) {
                 h.insert(
                     header::HOST,
-                    HeaderValue::from_str(&authority(&url, false))?,
+                    HeaderValue::from_str(&url[Position::BeforeHost..Position::AfterPort])?,
                 );
             }
             h.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
@@ -226,13 +223,7 @@ impl Config {
                     HeaderValue::from_str(&self.args.subprotocols.join(", "))?,
                 );
             }
-            let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
-                .max_buf_size(32 * 1024)
-                .handshake(TokioIo::new(io))
-                .await?;
-            tokio::spawn(async move {
-                let _ = conn.with_upgrades().await;
-            });
+            let mut sender = http1(io).await?;
             let mut response = sender
                 .send_request(request.body(Empty::<Bytes>::new())?)
                 .await
@@ -271,8 +262,7 @@ impl Config {
                         "refusing cross-origin redirect with a client certificate"
                     );
                     // Custom headers may contain credentials under arbitrary names.
-                    headers.clear();
-                    use_override = false;
+                    use_overrides = false;
                 }
                 url = next;
                 continue;
@@ -297,12 +287,13 @@ impl Config {
                         .is_some_and(|v| v.as_bytes() == expected.as_bytes()),
                 "invalid Sec-WebSocket-Accept response"
             );
-            let protocols: Vec<_> = h.get_all(header::SEC_WEBSOCKET_PROTOCOL).iter().collect();
+            let mut protocols = h.get_all(header::SEC_WEBSOCKET_PROTOCOL).iter();
+            let selected = protocols.next();
             ensure!(
-                protocols.len() <= 1,
+                protocols.next().is_none(),
                 "server returned multiple subprotocols"
             );
-            match protocols.first() {
+            match selected {
                 Some(value) => {
                     let selected = value.to_str()?;
                     ensure!(
@@ -374,30 +365,16 @@ impl Config {
                 let destination = if let Some(address) = override_address {
                     first_address(address).await?.to_string()
                 } else {
-                    authority(url, true)
+                    format!("{}:{port}", &url[Position::BeforeHost..Position::AfterHost])
                 };
                 let mut request = Request::builder()
                     .method("CONNECT")
                     .uri(&destination)
                     .header(header::HOST, &destination);
                 if !proxy.username().is_empty() || proxy.password().is_some() {
-                    let auth = format!(
-                        "{}:{}",
-                        decode(proxy.username())?,
-                        decode(proxy.password().unwrap_or(""))?
-                    );
-                    request = request.header(
-                        header::PROXY_AUTHORIZATION,
-                        format!("Basic {}", STANDARD.encode(auth)),
-                    );
+                    request = request.header(header::PROXY_AUTHORIZATION, basic_auth(proxy)?);
                 }
-                let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
-                    .max_buf_size(32 * 1024)
-                    .handshake(TokioIo::new(proxy_io))
-                    .await?;
-                tokio::spawn(async move {
-                    let _ = conn.with_upgrades().await;
-                });
+                let mut sender = http1(proxy_io).await?;
                 let mut response = sender
                     .send_request(request.body(Empty::<Bytes>::new())?)
                     .await
@@ -450,17 +427,6 @@ fn host_name(url: &Url) -> anyhow::Result<String> {
         url::Host::Ipv6(h) => h.to_string(),
     })
 }
-fn authority(url: &Url, explicit_port: bool) -> String {
-    let host = url.host().expect("validated host");
-    if explicit_port || url.port().is_some() {
-        format!(
-            "{host}:{}",
-            url.port_or_known_default().expect("validated scheme")
-        )
-    } else {
-        host.to_string()
-    }
-}
 fn origin(url: &Url) -> (&str, Option<url::Host<&str>>, Option<u16>) {
     (url.scheme(), url.host(), url.port_or_known_default())
 }
@@ -469,6 +435,26 @@ fn decode(value: &str) -> anyhow::Result<String> {
         .decode_utf8()
         .context("credentials are not UTF-8")?
         .into_owned())
+}
+/// The `Basic` credentials for the user and password in `url`.
+fn basic_auth(url: &Url) -> anyhow::Result<String> {
+    let auth = format!(
+        "{}:{}",
+        decode(url.username())?,
+        decode(url.password().unwrap_or(""))?
+    );
+    Ok(format!("Basic {}", STANDARD.encode(auth)))
+}
+/// Starts an HTTP/1.1 connection over `io` that can be upgraded.
+async fn http1(io: Stream) -> anyhow::Result<SendRequest<Empty<Bytes>>> {
+    let (sender, conn) = hyper::client::conn::http1::Builder::new()
+        .max_buf_size(32 * 1024)
+        .handshake(TokioIo::new(io))
+        .await?;
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    Ok(sender)
 }
 async fn first_address(address: &str) -> anyhow::Result<SocketAddr> {
     lookup_host(address)
@@ -512,16 +498,13 @@ fn tls_connector(args: &Args, client_identity: bool) -> anyhow::Result<TlsConnec
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots);
-    let mut config = if client_identity {
-        if let (Some(cert), Some(key)) = (&args.cert, &args.key) {
+    let mut config = match (client_identity, &args.cert, &args.key) {
+        (true, Some(cert), Some(key)) => {
             let key = rustls_pemfile::private_key(&mut BufReader::new(File::open(key)?))?
                 .context("no unencrypted PEM private key found")?;
             builder.with_client_auth_cert(certificates(cert)?, key)?
-        } else {
-            builder.with_no_client_auth()
         }
-    } else {
-        builder.with_no_client_auth()
+        _ => builder.with_no_client_auth(),
     };
     if args.no_check {
         config

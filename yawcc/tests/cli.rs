@@ -5,7 +5,7 @@ use futures_util::SinkExt;
 use sha1::{Digest, Sha1};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     process::{Child, Command},
     time::timeout,
 };
@@ -132,6 +132,20 @@ async fn listener() -> (TcpListener, String) {
     (listener, url)
 }
 
+/// Accepts one connection and upgrades it.
+async fn accept(listener: &TcpListener, extra: &str) -> (WebSocket<TcpStream>, String) {
+    let (stream, _) = listener.accept().await.unwrap();
+    upgrade(stream, extra).await
+}
+
+/// Reads a value that follows its one-byte length, as SOCKS5 sends them.
+async fn read_prefixed(stream: &mut TcpStream) -> Vec<u8> {
+    let n = stream.read_u8().await.unwrap();
+    let mut value = vec![0; n as usize];
+    stream.read_exact(&mut value).await.unwrap();
+    value
+}
+
 #[tokio::test]
 async fn pipelines_preserve_urls_blank_messages_and_final_line() {
     let (_server, url) = server(&[]).await;
@@ -202,8 +216,7 @@ async fn input_and_connection_errors_exit_nonzero_without_panics() {
 async fn headers_auth_and_subprotocol_are_sent_and_negotiated() {
     let (listener, url) = listener().await;
     let peer = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (ws, request) = upgrade(stream, "Sec-WebSocket-Protocol: chat\r\n").await;
+        let (ws, request) = accept(&listener, "Sec-WebSocket-Protocol: chat\r\n").await;
         assert_eq!(
             header(&request, "authorization"),
             Some("Basic dXNlcjpwYXNz")
@@ -283,8 +296,7 @@ async fn binary_formats_preserve_payloads() {
     ] {
         let (listener, url) = listener().await;
         let peer = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (mut ws, _) = upgrade(stream, "").await;
+            let (mut ws, _) = accept(&listener, "").await;
             ws.send(Frame::binary(vec![0, 255, 10])).await.unwrap();
             echo(ws).await;
         });
@@ -301,8 +313,7 @@ async fn invalid_utf8_and_transport_loss_are_failures() {
         let (listener, url) = listener().await;
         let payload = payload.to_vec();
         let peer = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (ws, _) = upgrade(stream, "").await;
+            let (ws, _) = accept(&listener, "").await;
             if payload.is_empty() {
                 drop(ws);
             } else {
@@ -324,8 +335,7 @@ async fn redirects_strip_cross_origin_headers_and_enforce_limit() {
     let (target, target_url) = listener().await;
     let (redirect, redirect_url) = listener().await;
     let peer = tokio::spawn(async move {
-        let (stream, _) = target.accept().await.unwrap();
-        let (ws, request) = upgrade(stream, "").await;
+        let (ws, request) = accept(&target, "").await;
         assert!(header(&request, "authorization").is_none());
         assert!(header(&request, "cookie").is_none());
         assert!(header(&request, "x-api-key").is_none());
@@ -423,28 +433,18 @@ async fn socks5h_preserves_proxy_dns_and_authentication() {
     let peer = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         assert_eq!(stream.read_u8().await.unwrap(), 5);
-        let methods = stream.read_u8().await.unwrap();
-        let mut buffer = vec![0; methods as usize];
-        stream.read_exact(&mut buffer).await.unwrap();
-        assert!(buffer.contains(&2));
+        assert!(read_prefixed(&mut stream).await.contains(&2));
         stream.write_all(&[5, 2]).await.unwrap();
         assert_eq!(stream.read_u8().await.unwrap(), 1);
-        let n = stream.read_u8().await.unwrap();
-        let mut user = vec![0; n as usize];
-        stream.read_exact(&mut user).await.unwrap();
-        let n = stream.read_u8().await.unwrap();
-        let mut password = vec![0; n as usize];
-        stream.read_exact(&mut password).await.unwrap();
+        let user = read_prefixed(&mut stream).await;
+        let password = read_prefixed(&mut stream).await;
         assert_eq!(user, b"user");
         assert_eq!(password, b"p@ss");
         stream.write_all(&[1, 0]).await.unwrap();
         let mut prefix = [0; 4];
         stream.read_exact(&mut prefix).await.unwrap();
         assert_eq!(prefix, [5, 1, 0, 3]);
-        let n = stream.read_u8().await.unwrap();
-        let mut host = vec![0; n as usize];
-        stream.read_exact(&mut host).await.unwrap();
-        assert_eq!(host, b"example.invalid");
+        assert_eq!(read_prefixed(&mut stream).await, b"example.invalid");
         assert_eq!(stream.read_u16().await.unwrap(), 80);
         stream
             .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
@@ -610,8 +610,7 @@ async fn malformed_handshakes_are_rejected_before_sending_messages() {
     ] {
         let (listener, url) = listener().await;
         let peer = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (mut ws, _) = upgrade(stream, extra).await;
+            let (mut ws, _) = accept(&listener, extra).await;
             assert!(ws.next_frame().await.is_err());
         });
         let output = client(&url, &["-x", "must not be sent"], None).await;
@@ -626,8 +625,7 @@ async fn close_codes_are_reported_and_peer_errors_fail() {
     for (code, should_succeed) in [(1000, true), (1001, true), (1011, false), (4000, false)] {
         let (listener, url) = listener().await;
         let peer = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (mut ws, _) = upgrade(stream, "").await;
+            let (mut ws, _) = accept(&listener, "").await;
             ws.send(Frame::close(code.into(), "peer reason"))
                 .await
                 .unwrap();
@@ -648,8 +646,7 @@ async fn close_codes_are_reported_and_peer_errors_fail() {
 async fn eof_waits_for_a_delayed_reply_and_closes_once() {
     let (listener, url) = listener().await;
     let peer = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (mut ws, _) = upgrade(stream, "").await;
+        let (mut ws, _) = accept(&listener, "").await;
         let frame = ws.next_frame().await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         ws.send(frame).await.unwrap();
@@ -670,15 +667,10 @@ async fn socks5_resolves_locally_and_accepts_an_empty_password() {
     let peer = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         assert_eq!(stream.read_u8().await.unwrap(), 5);
-        let n = stream.read_u8().await.unwrap();
-        let mut methods = vec![0; n as usize];
-        stream.read_exact(&mut methods).await.unwrap();
+        read_prefixed(&mut stream).await;
         stream.write_all(&[5, 2]).await.unwrap();
         assert_eq!(stream.read_u8().await.unwrap(), 1);
-        let n = stream.read_u8().await.unwrap();
-        let mut user = vec![0; n as usize];
-        stream.read_exact(&mut user).await.unwrap();
-        assert_eq!(user, b"user");
+        assert_eq!(read_prefixed(&mut stream).await, b"user");
         assert_eq!(stream.read_u8().await.unwrap(), 0);
         stream.write_all(&[1, 0]).await.unwrap();
         let mut prefix = [0; 4];
@@ -717,8 +709,7 @@ async fn remote_close_restores_terminal_while_readline_is_blocked() {
     let (listener, url) = listener().await;
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
     let peer = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (mut ws, _) = upgrade(stream, "").await;
+        let (mut ws, _) = accept(&listener, "").await;
         close_rx.await.unwrap();
         ws.send(Frame::close(1000.into(), "finished"))
             .await

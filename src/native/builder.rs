@@ -2,42 +2,30 @@
 
 use std::{
     future::Future,
+    io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     task::{Context, Poll},
 };
 
 use futures_util::{future::BoxFuture, FutureExt};
-#[cfg(feature = "tls")]
-use tokio_rustls::TlsConnector;
-use url::Url;
-
-use super::{Options, Proxy, WebSocket};
-use crate::{stream::MaybeTlsStream, Result};
 use tokio::net::TcpStream;
+#[cfg(feature = "tls")]
+use tokio_rustls::{rustls::pki_types::ServerName, TlsConnector};
+use url::{Host, Url};
+#[cfg(feature = "http2")]
+use {
+    super::{handshake::http1_upgrade, http2, HttpStream, HttpWebSocket, Role},
+    bytes::Bytes,
+    hyper_util::rt::TokioIo,
+};
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+use {std::sync::Arc, tokio_rustls::rustls};
 
-/// Type alias for HTTP requests used in WebSocket connection handling.
-///
-/// This alias represents HTTP requests with an empty body, used primarily for
-/// WebSocket protocol negotiation during the initial handshake process. It encapsulates
-/// the HTTP headers and metadata necessary for establishing WebSocket connections
-/// according to RFC 6455, while maintaining a minimal memory footprint by using
-/// an empty body type.
-///
-/// Used in conjunction with WebSocket upgrade mechanics to parse and validate
-/// incoming connection requests before transitioning to the WebSocket protocol.
-pub type HttpRequest = hyper::http::request::Request<()>;
-
-/// Type alias for HTTP request builders used in WebSocket client connection setup.
-///
-/// This alias represents the builder pattern used to construct HTTP requests during
-/// WebSocket handshake initialization. It encapsulates the ability to set headers,
-/// method, URI, and other request properties required for proper WebSocket protocol
-/// negotiation according to RFC 6455.
-///
-/// Used primarily in the client-side connection process to prepare the initial
-/// HTTP upgrade request with the appropriate WebSocket-specific headers.
-pub type HttpRequestBuilder = hyper::http::request::Builder;
+use super::{
+    tcp::connect_tcp, HttpRequest, HttpRequestBuilder, Options, Proxy, TcpWebSocket, WebSocket,
+};
+use crate::{stream::MaybeTlsStream, Result, WebSocketError};
 
 /// Builder for establishing WebSocket connections with customizable options.
 ///
@@ -67,28 +55,60 @@ pub type HttpRequestBuilder = hyper::http::request::Builder;
 /// multiplexed connection, so there is no socket to hand back. The builder methods are
 /// shared, and only the `Future` impls differ.
 pub struct WebSocketBuilder<S = MaybeTlsStream<TcpStream>> {
-    pub(super) opts: Option<WsBuilderOpts>,
-    pub(super) future: Option<BoxFuture<'static, Result<WebSocket<S>>>>,
+    opts: Option<WsBuilderOpts>,
+    future: Option<BoxFuture<'static, Result<WebSocket<S>>>>,
 }
 
 /// Internal options structure for WebSocketBuilder.
 ///
 /// Holds all the configuration options needed to establish a WebSocket connection,
 /// including the target URL, TLS connector, connection options, and HTTP request builder.
-pub(crate) struct WsBuilderOpts {
-    pub(super) url: Url,
-    pub(super) tcp_address: Option<SocketAddr>,
-    pub(super) local_address: Option<IpAddr>,
+struct WsBuilderOpts {
+    url: Url,
+    tcp_address: Option<SocketAddr>,
+    local_address: Option<IpAddr>,
     #[cfg(feature = "tls")]
-    pub(super) connector: Option<TlsConnector>,
-    pub(super) proxy: Option<Proxy>,
-    pub(super) establish_options: Option<Options>,
-    pub(super) http_builder: Option<HttpRequestBuilder>,
+    connector: Option<TlsConnector>,
+    proxy: Option<Proxy>,
+    establish_options: Options,
+    http_builder: HttpRequestBuilder,
     #[cfg(feature = "http2")]
-    pub(super) version: HttpVersion,
+    version: HttpVersion,
 }
 
 impl<S> WebSocketBuilder<S> {
+    /// Changes the options. Once the builder has been polled the connection is under way
+    /// with the options it had, and later changes are ignored.
+    fn set(mut self, change: impl FnOnce(&mut WsBuilderOpts)) -> Self {
+        if let Some(opts) = &mut self.opts {
+            change(opts);
+        }
+        self
+    }
+
+    /// Starts the connection on the first poll, then drives it.
+    fn poll_with<F>(
+        &mut self,
+        cx: &mut Context<'_>,
+        connect: impl FnOnce(WsBuilderOpts) -> F,
+    ) -> Poll<Result<WebSocket<S>>>
+    where
+        F: Future<Output = Result<WebSocket<S>>> + Send + 'static,
+    {
+        if let Some(opts) = self.opts.take() {
+            self.future = Some(Box::pin(connect(opts)));
+        }
+
+        match &mut self.future {
+            Some(future) => future.poll_unpin(cx),
+            // Only a builder whose HTTP version changed after its first poll has neither.
+            None => Poll::Ready(Err(io::Error::other(
+                "the HTTP version changed after the connection started",
+            )
+            .into())),
+        }
+    }
+
     /// Creates a new WebSocketBuilder with the specified URL.
     ///
     /// Initializes a builder with default settings that can be customized
@@ -96,7 +116,7 @@ impl<S> WebSocketBuilder<S> {
     ///
     /// # Parameters
     /// - `url`: The WebSocket URL to connect to (ws:// or wss://)
-    pub(super) fn new(url: Url) -> Self {
+    fn new(url: Url) -> Self {
         Self {
             opts: Some(WsBuilderOpts {
                 url,
@@ -105,8 +125,8 @@ impl<S> WebSocketBuilder<S> {
                 #[cfg(feature = "tls")]
                 connector: None,
                 proxy: None,
-                establish_options: None,
-                http_builder: None,
+                establish_options: Options::default(),
+                http_builder: HttpRequest::builder(),
                 #[cfg(feature = "http2")]
                 version: HttpVersion::Http1,
             }),
@@ -129,12 +149,8 @@ impl<S> WebSocketBuilder<S> {
     /// The builder for method chaining
     #[cfg(feature = "tls")]
     #[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
-    pub fn with_connector(mut self, connector: TlsConnector) -> Self {
-        let Some(opts) = &mut self.opts else {
-            unreachable!()
-        };
-        opts.connector = Some(connector);
-        self
+    pub fn with_connector(self, connector: TlsConnector) -> Self {
+        self.set(|opts| opts.connector = Some(connector))
     }
 
     /// Sets a custom TCP address for the WebSocket connection.
@@ -149,12 +165,8 @@ impl<S> WebSocketBuilder<S> {
     ///
     /// # Returns
     /// The builder for method chaining
-    pub fn with_tcp_address(mut self, address: SocketAddr) -> Self {
-        let Some(opts) = &mut self.opts else {
-            unreachable!()
-        };
-        opts.tcp_address = Some(address);
-        self
+    pub fn with_tcp_address(self, address: SocketAddr) -> Self {
+        self.set(|opts| opts.tcp_address = Some(address))
     }
 
     /// Binds the TCP socket to a local address before connecting.
@@ -168,12 +180,8 @@ impl<S> WebSocketBuilder<S> {
     ///
     /// # Returns
     /// The builder for method chaining
-    pub fn with_local_address(mut self, address: IpAddr) -> Self {
-        let Some(opts) = &mut self.opts else {
-            unreachable!()
-        };
-        opts.local_address = Some(address);
-        self
+    pub fn with_local_address(self, address: IpAddr) -> Self {
+        self.set(|opts| opts.local_address = Some(address))
     }
 
     /// Dials through a SOCKS5 proxy instead of connecting to the host directly.
@@ -201,12 +209,8 @@ impl<S> WebSocketBuilder<S> {
     ///     Ok(())
     /// }
     /// ```
-    pub fn with_proxy(mut self, proxy: Proxy) -> Self {
-        let Some(opts) = &mut self.opts else {
-            unreachable!()
-        };
-        opts.proxy = Some(proxy);
-        self
+    pub fn with_proxy(self, proxy: Proxy) -> Self {
+        self.set(|opts| opts.proxy = Some(proxy))
     }
 
     /// Sets WebSocket connection options.
@@ -219,12 +223,8 @@ impl<S> WebSocketBuilder<S> {
     ///
     /// # Returns
     /// The builder for method chaining
-    pub fn with_options(mut self, options: Options) -> Self {
-        let Some(opts) = &mut self.opts else {
-            unreachable!()
-        };
-        opts.establish_options = Some(options);
-        self
+    pub fn with_options(self, options: Options) -> Self {
+        self.set(|opts| opts.establish_options = options)
     }
 
     /// Sets a custom HTTP request builder for the WebSocket handshake.
@@ -254,12 +254,8 @@ impl<S> WebSocketBuilder<S> {
     ///     Ok(())
     /// }
     /// ```
-    pub fn with_request(mut self, builder: HttpRequestBuilder) -> Self {
-        let Some(opts) = &mut self.opts else {
-            unreachable!()
-        };
-        opts.http_builder = Some(builder);
-        self
+    pub fn with_request(self, builder: HttpRequestBuilder) -> Self {
+        self.set(|opts| opts.http_builder = builder)
     }
 }
 
@@ -291,14 +287,11 @@ impl WebSocketBuilder {
     /// # }
     /// ```
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
-    pub fn http_version(mut self, version: HttpVersion) -> WebSocketBuilder<super::HttpStream> {
-        let Some(mut opts) = self.opts.take() else {
-            unreachable!()
-        };
-        opts.version = version;
+    pub fn http_version(self, version: HttpVersion) -> WebSocketBuilder<super::HttpStream> {
+        let this = self.set(|opts| opts.version = version);
 
         WebSocketBuilder {
-            opts: Some(opts),
+            opts: this.opts,
             future: None,
         }
     }
@@ -375,16 +368,7 @@ impl Future for WebSocketBuilder<super::HttpStream> {
     /// [`HttpWebSocket`](super::HttpWebSocket): the HTTP/2 handshake hands back a stream
     /// of a multiplexed connection rather than the socket underneath it.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        if let Some(opts) = this.opts.take() {
-            let future = super::connect_versioned(opts);
-            this.future = Some(Box::pin(future));
-        }
-
-        let Some(pinned) = &mut this.future else {
-            unreachable!()
-        };
-        pinned.poll_unpin(cx)
+        self.get_mut().poll_with(cx, connect_versioned)
     }
 }
 
@@ -402,15 +386,260 @@ impl Future for WebSocketBuilder {
     /// - `Poll::Ready(Err(_))` when connection fails
     /// - `Poll::Pending` when connection is still in progress
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        if let Some(opts) = this.opts.take() {
-            let future = WebSocket::connect_priv(opts);
-            this.future = Some(Box::pin(future));
-        }
+        self.get_mut().poll_with(cx, WebSocket::connect_priv)
+    }
+}
 
-        let Some(pinned) = &mut this.future else {
-            unreachable!()
-        };
-        pinned.poll_unpin(cx)
+/// The only ALPN protocol the RFC 6455 handshake can run over.
+const HTTP1_ALPN: &[&[u8]] = &[b"http/1.1"];
+
+impl WebSocket<MaybeTlsStream<TcpStream>> {
+    /// Establishes a WebSocket connection to the specified `url`.
+    ///
+    /// This asynchronous function supports both `ws://` (non-secure) and `wss://` (secure) schemes.
+    /// `wss://` requires `tls`, enabled by default alongside `rustls-ring`. Without a
+    /// `rustls-*` provider feature, supply a connector with `with_connector`.
+    ///
+    /// # Parameters
+    /// - `url`: The WebSocket URL to connect to.
+    ///
+    /// # Returns
+    /// A `WebSocketBuilder` that can be further configured before establishing the connection.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// use yawc::WebSocket;
+    ///
+    /// #[tokio::main]
+    /// async fn main() -> yawc::Result<()> {
+    ///    let ws = WebSocket::connect("wss://echo.websocket.org".parse()?).await?;
+    ///    Ok(())
+    /// }
+    /// ```
+    pub fn connect(url: Url) -> WebSocketBuilder {
+        WebSocketBuilder::new(url)
+    }
+
+    async fn connect_priv(opts: WsBuilderOpts) -> Result<TcpWebSocket> {
+        let stream = connect_stream(&opts, HTTP1_ALPN).await?;
+
+        WebSocket::handshake_with_request(
+            opts.url,
+            stream,
+            opts.establish_options,
+            opts.http_builder,
+        )
+        .await
+    }
+}
+
+/// Connects and handshakes using the HTTP version selected on the builder.
+///
+/// Unlike [`WebSocket::connect_priv`] this always resolves to an [`HttpWebSocket`],
+/// because an HTTP/2 WebSocket is one stream of a multiplexed connection and there is no
+/// socket to hand back. Both versions therefore produce the same type.
+#[cfg(feature = "http2")]
+async fn connect_versioned(opts: WsBuilderOpts) -> Result<HttpWebSocket> {
+    // Over plaintext there is no ALPN to negotiate with, so HTTP/2 means prior knowledge.
+    let stream = connect_stream(&opts, alpn_for(opts.version)).await?;
+    let (url, options, builder) = (opts.url, opts.establish_options, opts.http_builder);
+
+    // Whatever the caller asked for is what runs. There is nothing to negotiate: a peer
+    // that speaks h2 usually still wants WebSockets over HTTP/1.1, so picking HTTP/2 on
+    // the strength of ALPN alone would be wrong more often than right. That is why the
+    // HTTP/2 handshake is opt-in and why it fails here rather than quietly downgrading.
+    match opts.version {
+        HttpVersion::Http2 => http2::handshake(url, stream, options, builder).await,
+        // `handshake_with_request` recovers the original stream type so callers get their
+        // socket back. This path keeps hyper's upgraded stream instead, since it has to
+        // produce the same type whichever HTTP version was asked for.
+        HttpVersion::Http1 => {
+            let (upgraded, negotiated) = http1_upgrade(url, stream, options, builder).await?;
+
+            Ok(WebSocket::new(
+                Role::Client,
+                HttpStream::from(TokioIo::new(upgraded)),
+                Bytes::new(),
+                negotiated,
+            ))
+        }
+    }
+}
+
+/// Opens the transport the handshake runs over.
+///
+/// This is the whole of what the two client entry points share: a TCP connection, dialled
+/// through a SOCKS5 proxy when one is configured, wrapped in TLS for a `wss://` URL. The
+/// tunnel is transparent by then, so TLS is negotiated with the target either way and the
+/// proxy never sees inside it.
+async fn connect_stream(opts: &WsBuilderOpts, alpn: &[&[u8]]) -> Result<MaybeTlsStream<TcpStream>> {
+    let secure = match opts.url.scheme() {
+        "ws" => false,
+        "wss" => true,
+        _ => return Err(WebSocketError::InvalidHttpScheme),
+    };
+    #[cfg(not(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")))]
+    let _ = alpn;
+
+    #[cfg(not(feature = "tls"))]
+    if secure {
+        return Err(WebSocketError::TlsDisabled);
+    }
+
+    #[cfg(feature = "tls")]
+    let connector = if secure {
+        Some(match opts.connector.clone() {
+            Some(connector) => connector,
+            #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+            None => tls_connector_with_alpn(alpn)?,
+            #[cfg(not(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")))]
+            None => return Err(WebSocketError::MissingTlsConnector),
+        })
+    } else {
+        None
+    };
+
+    let tcp_stream = dial(opts).await?;
+    let _ = tcp_stream.set_nodelay(opts.establish_options.no_delay);
+
+    #[cfg(feature = "tls")]
+    if let Some(connector) = connector {
+        let host = opts
+            .url
+            .host()
+            .ok_or(url::ParseError::EmptyHost)?
+            .to_string();
+        let domain = ServerName::try_from(host)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid dnsname"))?;
+
+        return Ok(MaybeTlsStream::Tls(
+            connector.connect(domain, tcp_stream).await?,
+        ));
+    }
+
+    Ok(MaybeTlsStream::Plain(tcp_stream))
+}
+
+/// Opens the TCP connection, either straight to the target or to a SOCKS5 proxy that is
+/// then asked to tunnel to it.
+async fn dial(opts: &WsBuilderOpts) -> Result<TcpStream> {
+    let local = opts.local_address;
+    if let Some(proxy) = opts.proxy.as_ref() {
+        return proxy.connect_from(&opts.url, opts.tcp_address, local).await;
+    }
+    if let Some(address) = opts.tcp_address {
+        return Ok(connect_tcp(local, address).await?);
+    }
+
+    // `connect_stream` only lets `ws` and `wss` through, and both have a default port.
+    let port = opts
+        .url
+        .port_or_known_default()
+        .ok_or(WebSocketError::InvalidHttpScheme)?;
+    Ok(match opts.url.host().ok_or(url::ParseError::EmptyHost)? {
+        Host::Domain(domain) => connect_tcp(local, (domain, port)).await?,
+        Host::Ipv4(ip) => connect_tcp(local, (ip, port)).await?,
+        Host::Ipv6(ip) => connect_tcp(local, (ip, port)).await?,
+    })
+}
+
+/// Returns the ALPN protocols to offer for a given HTTP version preference.
+#[cfg(feature = "http2")]
+fn alpn_for(version: HttpVersion) -> &'static [&'static [u8]] {
+    match version {
+        HttpVersion::Http1 => HTTP1_ALPN,
+        HttpVersion::Http2 => &[b"h2"],
+    }
+}
+
+/// Creates a TLS connector offering the given ALPN protocols.
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+fn tls_connector_with_alpn(alpn_protocols: &[&[u8]]) -> io::Result<TlsConnector> {
+    let root_cert_store =
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    let maybe_provider = rustls::crypto::CryptoProvider::get_default().cloned();
+
+    let provider = maybe_provider.unwrap_or_else(|| {
+        // Use ring as default if both are enabled, user can override with custom connector
+        #[cfg(feature = "rustls-ring")]
+        return Arc::new(rustls::crypto::ring::default_provider());
+
+        #[cfg(not(feature = "rustls-ring"))]
+        return Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    });
+
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        // Fails only for an installed default provider that supports no TLS version.
+        .with_protocol_versions(rustls::ALL_VERSIONS)
+        .map_err(io::Error::other)?
+        .with_root_certificates(root_cert_store)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn_protocols.iter().map(|proto| proto.to_vec()).collect();
+
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use tokio::net::TcpListener;
+    /// Setting an option on a builder that was already polled does not panic.
+    #[tokio::test]
+    async fn builder_setters_after_polling_do_not_panic() {
+        let mut builder = WebSocket::connect("ws://127.0.0.1:1/".parse().unwrap());
+        // Poll once so the connection starts.
+        std::future::poll_fn(|cx| {
+            let _ = std::future::Future::poll(std::pin::Pin::new(&mut builder), cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let _ = builder
+            .with_options(Options::default())
+            .with_local_address(Ipv4Addr::LOCALHOST.into())
+            .await;
+    }
+
+    /// `localhost` usually also resolves to `::1`, which an IPv4 local address must skip.
+    #[tokio::test]
+    async fn dial_picks_the_target_of_the_local_address_kind() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://localhost:{}/", listener.local_addr().unwrap().port());
+        let opts = WebSocket::connect(url.parse().unwrap())
+            .with_local_address(Ipv4Addr::LOCALHOST.into())
+            .opts
+            .unwrap();
+
+        let accept = tokio::spawn(async move { listener.accept().await });
+        dial(&opts).await.unwrap();
+        assert_eq!(accept.await.unwrap().unwrap().1.ip(), Ipv4Addr::LOCALHOST);
+    }
+
+    #[tokio::test]
+    async fn dial_reaches_an_ipv6_literal_url() {
+        let listener = TcpListener::bind("[::1]:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let opts = WebSocket::connect(url.parse().unwrap()).opts.unwrap();
+
+        let accept = tokio::spawn(async move { listener.accept().await });
+        dial(&opts).await.unwrap();
+        accept.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn dial_from_an_address_of_the_other_kind_fails() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let opts = WebSocket::connect(url.parse().unwrap())
+            .with_local_address(Ipv6Addr::LOCALHOST.into())
+            .opts
+            .unwrap();
+
+        let err = dial(&opts).await.expect_err("IPv6 socket, IPv4 listener");
+        assert_eq!(
+            err.as_io_error().map(io::Error::kind),
+            Some(io::ErrorKind::AddrNotAvailable)
+        );
     }
 }

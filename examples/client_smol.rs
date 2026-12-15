@@ -5,6 +5,7 @@ use futures::{SinkExt, StreamExt};
 use futures_rustls::TlsConnector;
 use rustls_pki_types::ServerName;
 use smol::{net::TcpStream, Timer};
+use tokio_util::compat::FuturesAsyncReadCompatExt;
 use url::Url;
 use yawc::{Frame, OpCode, Options, WebSocket};
 
@@ -27,66 +28,12 @@ async fn connect(
 
     let ws = WebSocket::handshake(
         url,
-        Adapter(tls_stream),
+        tls_stream.compat(),
         Options::default().with_balanced_compression(),
     )
     .await?;
 
     Ok(ws)
-}
-
-struct Adapter<S>(S);
-
-impl<S> tokio::io::AsyncRead for Adapter<S>
-where
-    S: futures::AsyncRead + Unpin,
-{
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        // Get the unfilled portion of the buffer as a mutable slice
-        let unfilled = buf.initialize_unfilled();
-
-        // Call the futures AsyncRead trait method
-        match std::pin::Pin::new(&mut self.0).poll_read(cx, unfilled) {
-            std::task::Poll::Ready(Ok(n)) => {
-                // Advance the buffer by the number of bytes read
-                buf.advance(n);
-                std::task::Poll::Ready(Ok(()))
-            }
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
-            std::task::Poll::Pending => std::task::Poll::Pending,
-        }
-    }
-}
-
-impl<S> tokio::io::AsyncWrite for Adapter<S>
-where
-    S: futures::AsyncWrite + Unpin,
-{
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.0).poll_close(cx)
-    }
 }
 
 fn main() {
@@ -127,12 +74,11 @@ fn main() {
                 }
                 // Handle incoming frames
                 frame = client.next() => {
-                    if frame.is_none() {
+                    let Some(frame) = frame else {
                         log::debug!("Disconnected");
                         break;
-                    }
+                    };
 
-                    let frame = frame.unwrap();
                     let (opcode, _is_fin, body) = frame.into_parts();
                     match opcode {
                         OpCode::Text => {

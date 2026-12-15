@@ -177,6 +177,11 @@ pub enum WebSocketError {
     #[error("Invalid UTF-8")]
     InvalidUTF8,
 
+    /// A client received a masked frame, which RFC 6455 forbids a server to send.
+    #[error("Server sent a masked frame")]
+    #[cfg(not(target_arch = "wasm32"))]
+    MaskedFrame,
+
     /// Continuation frame without initial frame.
     #[error("Invalid continuation frame")]
     #[cfg(not(target_arch = "wasm32"))]
@@ -301,6 +306,12 @@ pub enum WebSocketError {
     #[error(transparent)]
     HTTPError(#[from] hyper::Error),
 
+    /// An HTTP request or response could not be built, for example because a header on
+    /// the caller's request builder is invalid.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error(transparent)]
+    HttpBuildError(#[from] hyper::http::Error),
+
     #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
     #[error("js value: {0:?}")]
     Js(wasm_bindgen::JsValue),
@@ -319,6 +330,7 @@ impl WebSocketError {
         matches!(
             self,
             Self::InvalidFragment
+                | Self::MaskedFrame
                 | Self::FragmentTimeout
                 | Self::InvalidContinuationFrame
                 | Self::InvalidCloseFrame

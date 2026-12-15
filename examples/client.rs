@@ -40,12 +40,11 @@ async fn main() {
             }
             // Handle incoming frames
             frame = client.next() => {
-                if frame.is_none() {
+                let Some(frame) = frame else {
                     log::debug!("Disconnected");
                     break;
-                }
+                };
 
-                let frame = frame.unwrap();
                 let (opcode, _is_fin, body) = frame.into_parts();
                 match opcode {
                     OpCode::Text => {
