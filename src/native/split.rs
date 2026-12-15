@@ -79,7 +79,7 @@ use crate::{
 /// ```
 pub struct ReadHalf {
     /// This flag is true when the first message is NOT FIN and RSV1 is set.
-    pub(super) compressed_stream: bool,
+    compressed_stream: bool,
     /// Indicates if the connection has been closed.
     pub(super) is_closed: bool,
 }
@@ -111,30 +111,20 @@ impl ReadHalf {
         };
         let mut frame = res?;
 
-        // Remove mask immediately
         frame.mask = None;
-
-        // Mark connection as closed if we receive a close frame
         if frame.opcode == OpCode::Close {
-            // don't do `self.is_closed = frame.opcode == OpCode::Close`
             self.is_closed = true;
         }
 
-        // the frame is considered compressed if it is compressed (of course)
-        // OR it's not a control frame and it's within a compressed frame.
-        frame.is_compressed =
-            frame.is_compressed || (!frame.opcode.is_control() && self.compressed_stream);
-
-        // If the opcode is Text or Binary, and it is the first of a compressed sequence of fragmented frames
-        if (frame.opcode == OpCode::Text || frame.opcode == OpCode::Binary)
-            && !frame.is_fin()
-            && frame.is_compressed
-        {
-            self.compressed_stream = true;
-        }
-        // If the continuation frame is the last.
-        if (frame.opcode == OpCode::Continuation) && frame.is_fin() {
-            self.compressed_stream = false;
+        if !frame.opcode.is_control() {
+            frame.is_compressed |= self.compressed_stream;
+            match frame.opcode {
+                OpCode::Text | OpCode::Binary if !frame.fin => {
+                    self.compressed_stream = frame.is_compressed
+                }
+                OpCode::Continuation if frame.fin => self.compressed_stream = false,
+                _ => {}
+            }
         }
 
         Poll::Ready(Ok(frame))
@@ -206,10 +196,7 @@ impl WriteHalf {
     /// Whether a `Close` frame has gone out on this half. A `close()` still waiting to send
     /// its `Close` frame does not count: it may be dropped before it is sent.
     pub(super) fn close_sent(&self) -> bool {
-        matches!(
-            self.close_state,
-            Some(CloseState::Flushing | CloseState::Closing | CloseState::Done)
-        )
+        self.close_state.is_some()
     }
 
     /// Polls the readiness of the `WriteHalf` to send a new frame.

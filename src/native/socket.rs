@@ -33,144 +33,10 @@ pub type TcpWebSocket = WebSocket<MaybeTlsStream<TcpStream>>;
 /// which wraps hyper's upgraded HTTP connections.
 pub type HttpWebSocket = WebSocket<HttpStream>;
 
-struct FragmentationState {
+struct IncomingMessage {
     started: Instant,
     opcode: OpCode,
-    is_compressed: bool,
-    bytes_read: usize,
 }
-
-/// Handles fragmentation and defragmentation of WebSocket frames.
-///
-/// This layer is responsible for:
-/// - **Outgoing fragmentation**: Breaking large frames into smaller fragments based on fragment_size
-/// - **Incoming defragmentation**: Reassembling fragmented messages received from the peer
-///
-/// The layer is owned by WebSocket and operates independently for read and write operations.
-struct FragmentLayer {
-    /// Queue for outgoing fragments (from automatic fragmentation)
-    outgoing_fragments: VecDeque<Frame>,
-    /// Fragment accumulation for assembling incoming fragmented messages
-    incoming_fragment: Option<FragmentationState>,
-    /// Storage for the fragmented message being assembled, handed to its payload.
-    incoming_buffer: BytesMut,
-    /// Maximum fragment size for outgoing messages
-    fragment_size: Option<usize>,
-    /// Maximum buffer size for incoming fragmented messages
-    max_read_buffer: usize,
-    /// Assembled messages up to this size leave `incoming_buffer` its allocation.
-    retained: usize,
-    /// Timeout for receiving complete fragmented messages
-    fragment_timeout: Option<Duration>,
-}
-
-impl FragmentLayer {
-    /// Creates a new FragmentLayer with the given configuration.
-    fn new(
-        fragment_size: Option<usize>,
-        max_read_buffer: usize,
-        fragment_timeout: Option<Duration>,
-        retained: usize,
-    ) -> Self {
-        Self {
-            outgoing_fragments: VecDeque::new(),
-            incoming_fragment: None,
-            incoming_buffer: BytesMut::new(),
-            fragment_size,
-            max_read_buffer,
-            retained,
-            fragment_timeout,
-        }
-    }
-
-    fn remaining_read_capacity(&self) -> usize {
-        let bytes_read = self
-            .incoming_fragment
-            .as_ref()
-            .map_or(0, |fragment| fragment.bytes_read);
-        self.max_read_buffer.saturating_sub(bytes_read)
-    }
-
-    /// Processes an incoming frame, handling fragmentation and reassembly.
-    ///
-    /// Returns:
-    /// - `Ok(Some(frame))` if a complete frame is ready (either non-fragmented or fully reassembled)
-    /// - `Ok(None)` if this is a fragment and we're still waiting for more
-    /// - `Err` if there's a protocol violation or timeout
-    fn assemble_incoming(&mut self, mut frame: Frame) -> Result<Option<Frame>> {
-        match frame.opcode {
-            OpCode::Text | OpCode::Binary => {
-                // Check for invalid fragmentation state
-                if self.incoming_fragment.is_some() {
-                    return Err(WebSocketError::InvalidFragment);
-                }
-
-                // Handle fragmented messages
-                if !frame.fin {
-                    self.incoming_buffer.clear();
-                    self.incoming_buffer.extend_from_slice(&frame.payload);
-                    let fragmentation = FragmentationState {
-                        started: Instant::now(),
-                        opcode: frame.opcode,
-                        is_compressed: frame.is_compressed,
-                        bytes_read: frame.payload.len(),
-                    };
-                    self.incoming_fragment = Some(fragmentation);
-
-                    return Ok(None);
-                }
-
-                // Non-fragmented message - return as-is
-                Ok(Some(frame))
-            }
-            OpCode::Continuation => {
-                let mut fragment = self
-                    .incoming_fragment
-                    .take()
-                    .ok_or_else(|| WebSocketError::InvalidFragment)?;
-
-                fragment.bytes_read += frame.payload.len();
-
-                // Check buffer size
-                if fragment.bytes_read >= self.max_read_buffer {
-                    return Err(WebSocketError::FrameTooLarge);
-                }
-
-                // Check timeout
-                if let Some(timeout) = self.fragment_timeout {
-                    if fragment.started.elapsed() > timeout {
-                        return Err(WebSocketError::FragmentTimeout);
-                    }
-                }
-
-                self.incoming_buffer.extend_from_slice(&frame.payload);
-
-                if frame.fin {
-                    // Assemble complete message
-                    frame.opcode = fragment.opcode;
-                    frame.is_compressed = fragment.is_compressed;
-                    // Within the retained limit, split so the buffer keeps its allocation.
-                    frame.payload = if self.incoming_buffer.len() > self.retained {
-                        mem::take(&mut self.incoming_buffer).freeze()
-                    } else {
-                        self.incoming_buffer.split().freeze()
-                    };
-
-                    Ok(Some(frame))
-                } else {
-                    self.incoming_fragment = Some(fragment);
-                    Ok(None)
-                }
-            }
-            _ => {
-                // Control frames pass through unchanged
-                Ok(Some(frame))
-            }
-        }
-    }
-}
-
-// ================== WebSocket ====================
 
 /// WebSocket stream for both clients and servers.
 ///
@@ -283,8 +149,13 @@ impl FragmentLayer {
 pub struct WebSocket<S> {
     streaming: Streaming<S>,
     check_utf8: bool,
-    /// Handles fragmentation and defragmentation of frames
-    fragment_layer: FragmentLayer,
+    fragment_size: Option<usize>,
+    outgoing: VecDeque<Frame>,
+    incoming: Option<IncomingMessage>,
+    fragment_buffer: BytesMut,
+    max_read_buffer: usize,
+    retained: usize,
+    fragment_timeout: Option<Duration>,
     /// A read error returned once the Close frame it queued has been written
     read_error: Option<WebSocketError>,
 }
@@ -348,9 +219,10 @@ where
                 }
                 return Poll::Ready(Err(err));
             }
-            let frame = ready!(self
-                .streaming
-                .poll_next_frame_with_limit(cx, self.fragment_layer.remaining_read_capacity()))?;
+            let remaining = self
+                .max_read_buffer
+                .saturating_sub(self.fragment_buffer.len());
+            let frame = ready!(self.streaming.poll_next_frame_with_limit(cx, remaining))?;
             match self.on_frame(frame) {
                 Ok(Some(ok)) => break Poll::Ready(Ok(ok)),
                 Ok(None) => continue,
@@ -443,39 +315,73 @@ where
     /// The `read_buf` parameter should contain any bytes that were read from the stream
     /// during the HTTP upgrade but weren't consumed (leftover data after the HTTP response).
     pub(super) fn new(role: Role, stream: S, read_buf: Bytes, opts: Negotiation) -> Self {
+        let fragmentation = opts.fragmentation.as_ref();
         Self {
             streaming: Streaming::new(role, stream, read_buf, &opts),
             check_utf8: opts.utf8,
-            fragment_layer: FragmentLayer::new(
-                // A size of zero turns fragmentation off rather than looping forever.
-                opts.fragmentation
-                    .as_ref()
-                    .and_then(|f| f.fragment_size)
-                    .filter(|&size| size > 0),
-                opts.max_read_buffer,
-                opts.fragmentation.as_ref().and_then(|f| f.timeout),
-                opts.retained_buffer_limit.unwrap_or(0),
-            ),
+            fragment_size: fragmentation
+                .and_then(|f| f.fragment_size)
+                .filter(|&size| size > 0),
+            outgoing: VecDeque::new(),
+            incoming: None,
+            fragment_buffer: BytesMut::new(),
+            max_read_buffer: opts.max_read_buffer,
+            retained: opts.retained_buffer_limit.unwrap_or(0),
+            fragment_timeout: fragmentation.and_then(|f| f.timeout),
             read_error: None,
         }
     }
 
-    fn on_frame(&mut self, frame: Frame) -> Result<Option<Frame>> {
-        let Some(frame) = self.fragment_layer.assemble_incoming(frame)? else {
-            return Ok(None); // Still waiting for more fragments
-        };
-
-        if frame.opcode == OpCode::Text && self.check_utf8 {
-            #[cfg(not(feature = "simd"))]
-            if std::str::from_utf8(&frame.payload).is_err() {
-                return Err(WebSocketError::InvalidUTF8);
+    fn on_frame(&mut self, mut frame: Frame) -> Result<Option<Frame>> {
+        // Streaming has already decompressed the payload and checked the remaining budget.
+        match frame.opcode {
+            OpCode::Text | OpCode::Binary => {
+                if self.incoming.is_some() {
+                    return Err(WebSocketError::InvalidFragment);
+                }
+                if !frame.fin {
+                    self.fragment_buffer.extend_from_slice(&frame.payload);
+                    self.incoming = Some(IncomingMessage {
+                        started: Instant::now(),
+                        opcode: frame.opcode,
+                    });
+                    return Ok(None);
+                }
             }
-            #[cfg(feature = "simd")]
-            if simdutf8::basic::from_utf8(&frame.payload).is_err() {
-                return Err(WebSocketError::InvalidUTF8);
+            OpCode::Continuation => {
+                let first = self
+                    .incoming
+                    .as_ref()
+                    .ok_or(WebSocketError::InvalidFragment)?;
+                if self
+                    .fragment_timeout
+                    .is_some_and(|timeout| first.started.elapsed() > timeout)
+                {
+                    return Err(WebSocketError::FragmentTimeout);
+                }
+                self.fragment_buffer.extend_from_slice(&frame.payload);
+                if !frame.fin {
+                    return Ok(None);
+                }
+                frame.opcode = first.opcode;
+                self.incoming = None;
+                frame.payload = if self.fragment_buffer.len() > self.retained {
+                    mem::take(&mut self.fragment_buffer).freeze()
+                } else {
+                    self.fragment_buffer.split().freeze()
+                };
             }
+            _ => return Ok(Some(frame)),
         }
 
+        #[cfg(feature = "simd")]
+        use simdutf8::basic::from_utf8;
+        #[cfg(not(feature = "simd"))]
+        use std::str::from_utf8;
+
+        if frame.opcode == OpCode::Text && self.check_utf8 && from_utf8(&frame.payload).is_err() {
+            return Err(WebSocketError::InvalidUTF8);
+        }
         Ok(Some(frame))
     }
 }
@@ -506,11 +412,11 @@ where
         this.streaming.poll_ready_unpin(cx)
     }
 
-    fn start_send(self: Pin<&mut Self>, item: Frame) -> std::result::Result<(), Self::Error> {
+    fn start_send(self: Pin<&mut Self>, mut item: Frame) -> std::result::Result<(), Self::Error> {
         let this = self.get_mut();
         // RFC 6455, Section 5.5: control frames are never fragmented. `poll_ready` has
         // already sent every queued fragment, so this keeps frames in order.
-        let Some(fragment_size) = this.fragment_layer.fragment_size else {
+        let Some(fragment_size) = this.fragment_size else {
             return this.streaming.start_send_unpin(item);
         };
         if !item.is_fin() {
@@ -519,9 +425,13 @@ where
         if item.opcode.is_control() {
             return this.streaming.start_send_unpin(item);
         }
-        this.fragment_layer
-            .outgoing_fragments
-            .extend(item.into_fragments(fragment_size));
+        while item.payload.len() > fragment_size {
+            let chunk = item.payload.split_to(fragment_size);
+            this.outgoing
+                .push_back(Frame::new(false, item.opcode, item.mask, chunk));
+            item.opcode = OpCode::Continuation;
+        }
+        this.outgoing.push_back(item);
         Ok(())
     }
 
@@ -540,10 +450,10 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<std::result::Result<(), Self::Error>> {
         let this = self.get_mut();
-        if !this.fragment_layer.outgoing_fragments.is_empty() && this.streaming.closing() {
+        if !this.outgoing.is_empty() && this.streaming.closing() {
             // A Close reply takes precedence over unsent data.
             ready!(this.streaming.poll_flush_obligated(ContextKind::Write, cx))?;
-            this.fragment_layer.outgoing_fragments.clear();
+            this.outgoing.clear();
         } else {
             ready!(this.poll_flush_fragments(cx))?;
         }
@@ -556,9 +466,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     fn poll_flush_fragments(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        while !self.fragment_layer.outgoing_fragments.is_empty() {
+        while !self.outgoing.is_empty() {
             ready!(self.streaming.poll_ready_unpin(cx))?;
-            if let Some(fragment) = self.fragment_layer.outgoing_fragments.pop_front() {
+            if let Some(fragment) = self.outgoing.pop_front() {
                 self.streaming.start_send_unpin(fragment)?;
             }
         }

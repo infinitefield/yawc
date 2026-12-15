@@ -365,7 +365,7 @@ where
         self.poll_next_frame_with_limit(cx, self.max_payload_read)
     }
 
-    pub(crate) fn poll_next_frame_with_limit(
+    pub(super) fn poll_next_frame_with_limit(
         &mut self,
         cx: &mut Context<'_>,
         max_read_buffer: usize,
@@ -386,21 +386,14 @@ where
                 self.on_frame(frame, max_read_buffer)
             })
         });
-        match res {
-            Poll::Ready(Ok(frame)) => Poll::Ready(Ok(frame)),
-            Poll::Ready(Err(WebSocketError::ConnectionClosed)) => {
+        match &res {
+            Poll::Pending | Poll::Ready(Err(WebSocketError::ConnectionClosed)) => {
                 ready!(self.poll_flush_obligated(ContextKind::Read, cx))?;
-                Poll::Ready(Err(WebSocketError::ConnectionClosed))
             }
-            Poll::Ready(Err(err)) => {
-                self.fail(&err);
-                Poll::Ready(Err(err))
-            }
-            Poll::Pending => {
-                ready!(self.poll_flush_obligated(ContextKind::Read, cx))?;
-                Poll::Pending
-            }
+            Poll::Ready(Err(err)) => self.fail(err),
+            Poll::Ready(Ok(_)) => {}
         }
+        res
     }
 
     /// Gives back the memory a frame larger than the read buffer made it grow to.
@@ -508,16 +501,7 @@ where
             WebSocketError::FrameTooLarge => CloseCode::Size,
             WebSocketError::InvalidUTF8 => CloseCode::Invalid,
             WebSocketError::InvalidOpCode(_) => CloseCode::Unsupported,
-            WebSocketError::ReservedBitsNotZero
-            | WebSocketError::ControlFrameFragmented
-            | WebSocketError::PingFrameTooLarge
-            | WebSocketError::InvalidFragment
-            | WebSocketError::MaskedFrame
-            | WebSocketError::InvalidCloseFrame
-            | WebSocketError::InvalidCloseCode
-            | WebSocketError::FragmentTimeout
-            | WebSocketError::InvalidContinuationFrame
-            | WebSocketError::CompressionNotSupported => CloseCode::Protocol,
+            err if err.is_protocol_error() => CloseCode::Protocol,
             _ => CloseCode::Error,
         };
         self.emit_close(Frame::close(code, err.to_string()));
@@ -871,32 +855,6 @@ mod tests {
         // The binary frame (10-byte header), then the reply to the client's Close.
         assert_eq!(sent.len(), 10 + 64 * 1024 + 4);
         assert_eq!(&sent[10 + 64 * 1024..], b"\x88\x02\x03\xe8");
-    }
-}
-
-#[cfg(test)]
-mod wake_tests {
-    use super::{ContextKind, WakeProxy};
-    use futures_util::task::ArcWake;
-    use std::{
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        },
-        task::{Context, Poll, Wake, Waker},
-    };
-
-    #[derive(Default)]
-    struct WakeCount(AtomicUsize);
-
-    impl Wake for WakeCount {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
     }
 
     #[test]

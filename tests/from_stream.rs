@@ -307,3 +307,46 @@ async fn closing_never_writes_queued_fragments_after_a_close_reply() {
         assert_eq!(bytes, b"\x88\x02\x03\xe9");
     }
 }
+
+#[tokio::test]
+async fn automatic_fragments_keep_the_mask_and_only_the_last_finishes() {
+    let (io, mut peer) = duplex(128);
+    let options = Options::default().with_max_fragment_size(2);
+    let mut client = WebSocket::from_stream(io, Role::Client, options).unwrap();
+    client
+        .send(Frame::text("abcdef").with_mask([1, 2, 3, 4]))
+        .await
+        .unwrap();
+    drop(client);
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).await.unwrap();
+    assert_eq!(
+        wire,
+        [
+            0x01,
+            0x82,
+            1,
+            2,
+            3,
+            4,
+            b'a' ^ 1,
+            b'b' ^ 2,
+            0x00,
+            0x82,
+            1,
+            2,
+            3,
+            4,
+            b'c' ^ 1,
+            b'd' ^ 2,
+            0x80,
+            0x82,
+            1,
+            2,
+            3,
+            4,
+            b'e' ^ 1,
+            b'f' ^ 2,
+        ]
+    );
+}

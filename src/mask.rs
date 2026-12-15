@@ -279,9 +279,10 @@ mod tests {
         for (mask, buffer, offsets) in cases {
             for offset in offsets {
                 let original = &buffer[offset..];
-                let mut data = original.to_vec();
+                let mut copy = buffer.clone();
+                let data = &mut copy[offset..];
 
-                apply_mask(&mut data, mask);
+                apply_mask(data, mask);
                 for (i, &byte) in data.iter().enumerate() {
                     assert_eq!(
                         byte,
@@ -290,7 +291,7 @@ mod tests {
                     );
                 }
 
-                apply_mask(&mut data, mask);
+                apply_mask(data, mask);
                 assert_eq!(data, original);
             }
         }
