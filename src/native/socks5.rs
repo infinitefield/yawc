@@ -18,7 +18,7 @@ use tokio::{
 };
 use url::{Host, Url};
 
-use super::connect_tcp;
+use super::tcp::connect_tcp;
 use crate::{Result, WebSocketError};
 
 /// The protocol version this module speaks.

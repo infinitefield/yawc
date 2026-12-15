@@ -33,7 +33,7 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use url::Url;
 
-use super::{HttpRequestBuilder, HttpStream, HttpWebSocket, Negotiation, Options, Role};
+use super::{options::Negotiation, HttpRequestBuilder, HttpStream, HttpWebSocket, Options, Role};
 use crate::{compression::WebSocketExtensions, Result, WebSocketError};
 
 /// The value of the `:protocol` pseudo-header identifying a WebSocket stream.
@@ -132,7 +132,7 @@ where
     F::Output: Send + 'static,
 {
     fn execute(&self, fut: F) {
-        super::spawn_connection(fut);
+        super::handshake::spawn_connection(fut);
     }
 }
 
@@ -161,7 +161,7 @@ where
     let (mut sender, conn) =
         hyper::client::conn::http2::handshake(Spawner, TokioIo::new(io)).await?;
 
-    super::spawn_connection(async move {
+    super::handshake::spawn_connection(async move {
         if let Err(err) = conn.await {
             log::debug!("http2 connection closed: {err:?}");
         }
