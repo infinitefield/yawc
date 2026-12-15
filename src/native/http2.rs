@@ -91,15 +91,7 @@ fn build_request(
         .extensions_mut()
         .insert(Protocol::from_static(WEBSOCKET_PROTOCOL));
 
-    if let Some(compression) = options.compression.as_ref() {
-        let extensions = WebSocketExtensions::from(compression);
-        let header_value =
-            HeaderValue::try_from(extensions.to_string()).map_err(hyper::http::Error::from)?;
-        request
-            .headers_mut()
-            .insert(header::SEC_WEBSOCKET_EXTENSIONS, header_value);
-    }
-
+    super::handshake::offer_compression(request.headers_mut(), options)?;
     Ok(request)
 }
 

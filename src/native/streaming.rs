@@ -53,25 +53,26 @@ use std::{
     future::poll_fn,
     pin::Pin,
     sync::Arc,
-    task::{ready, Context, Poll},
+    task::{ready, Context, Poll, Waker},
 };
 
 use bytes::{Bytes, BytesMut};
-use futures_util::{Sink, Stream};
+use futures_util::{
+    task::{waker_ref, ArcWake, AtomicWaker},
+    Sink, Stream,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Framed, FramedParts};
 
 use crate::{
     close::CloseCode,
     codec::{self, Codec},
-    compression::{Compressor, Decompressor},
+    compression::{CompressionConfig, Compressor, Decompressor},
     frame::MAX_HEAD_SIZE,
     Frame, OpCode, ReadHalf, Result, Role, WebSocketError, WriteHalf,
 };
 
 use super::options::Negotiation;
-use futures_util::task::{waker_ref, ArcWake, AtomicWaker};
-use std::task::Waker;
 
 /// Type of context for wake operations in the WebSocket stream.
 ///
@@ -297,8 +298,14 @@ where
             wake_proxy: Arc::new(WakeProxy::default()),
             obligated_sends: VecDeque::new(),
             flush_sends: false,
-            deflate: negotiated.compressor(),
-            inflate: negotiated.decompressor(),
+            deflate: negotiated
+                .compression
+                .as_ref()
+                .map(CompressionConfig::compressor),
+            inflate: negotiated
+                .compression
+                .as_ref()
+                .map(CompressionConfig::decompressor),
             max_payload_read: negotiated.max_payload_read,
             compression_threshold: negotiated.compression_threshold,
             read_buffer_capacity: negotiated

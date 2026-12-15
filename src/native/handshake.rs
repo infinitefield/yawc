@@ -213,13 +213,7 @@ where
         .header(header::SEC_WEBSOCKET_VERSION, "13")
         .body(Empty::<Bytes>::new())?;
 
-    if let Some(compression) = options.compression.as_ref() {
-        let extensions = WebSocketExtensions::from(compression);
-        let header_value =
-            HeaderValue::try_from(extensions.to_string()).map_err(hyper::http::Error::from)?;
-        req.headers_mut()
-            .insert(header::SEC_WEBSOCKET_EXTENSIONS, header_value);
-    }
+    offer_compression(req.headers_mut(), &options)?;
 
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
 
@@ -235,6 +229,15 @@ where
     let upgraded = hyper::upgrade::on(&mut response).await?;
 
     Ok((upgraded, negotiated))
+}
+
+pub(super) fn offer_compression(headers: &mut HeaderMap, options: &Options) -> Result<()> {
+    if let Some(compression) = &options.compression {
+        let offer = WebSocketExtensions::from(compression);
+        let value = HeaderValue::try_from(offer.to_string()).map_err(hyper::http::Error::from)?;
+        headers.insert(header::SEC_WEBSOCKET_EXTENSIONS, value);
+    }
+    Ok(())
 }
 
 /// Drives a hyper connection in the background on whichever runtime is enabled.

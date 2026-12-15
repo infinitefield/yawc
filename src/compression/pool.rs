@@ -64,7 +64,6 @@ pub struct DeflatePool {
 }
 
 struct Shared {
-    capacity: usize,
     deflate: [ArrayQueue<Deflate>; WINDOW_SIZES],
     inflate: [ArrayQueue<Inflate>; WINDOW_SIZES],
 }
@@ -74,7 +73,6 @@ impl DeflatePool {
     pub fn new(capacity: usize) -> Self {
         let shared = (capacity > 0).then(|| {
             Arc::new(Shared {
-                capacity,
                 deflate: array::from_fn(|_| ArrayQueue::new(capacity)),
                 inflate: array::from_fn(|_| ArrayQueue::new(capacity)),
             })
@@ -117,7 +115,10 @@ impl DeflatePool {
 
 impl fmt::Debug for DeflatePool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let capacity = self.shared.as_ref().map_or(0, |shared| shared.capacity);
+        let capacity = self
+            .shared
+            .as_ref()
+            .map_or(0, |shared| shared.deflate[0].capacity());
         f.debug_struct("DeflatePool")
             .field("capacity", &capacity)
             .finish_non_exhaustive()
@@ -143,7 +144,7 @@ mod tests {
     use super::*;
     use crate::{
         compression::{CompressionConfig, WebSocketExtensions},
-        Role, WebSocketError,
+        DeflateOptions, Role, WebSocketError,
     };
 
     const NO_CONTEXT: &str =
@@ -151,14 +152,14 @@ mod tests {
 
     fn config(extensions: &str, pool: &DeflatePool) -> CompressionConfig {
         let extensions = WebSocketExtensions::from_str(extensions).unwrap();
-        CompressionConfig::resolve(
-            Some(&extensions),
-            Some(CompressionLevel::fast()),
-            Role::Server,
-        )
-        .unwrap()
-        .unwrap()
-        .with_pool(Some(pool.clone()))
+        let options = DeflateOptions {
+            level: CompressionLevel::fast(),
+            pool: Some(pool.clone()),
+            ..Default::default()
+        };
+        CompressionConfig::resolve(Some(&extensions), Some(&options), None, Role::Server)
+            .unwrap()
+            .unwrap()
     }
 
     fn idle_compressors(pool: &DeflatePool) -> usize {
