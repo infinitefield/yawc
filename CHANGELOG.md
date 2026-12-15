@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- `WebSocketError` gains `MaskedFrame`. Exhaustive matches need an arm for it.
 - `Options` gains `retained_buffer_limit`. Struct literals that list every
   field need it or `..Default::default()`.
 
@@ -26,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A client fails the connection with `WebSocketError::MaskedFrame` and Close
+  code 1002 when the server sends a masked frame, as RFC 6455 requires. It used
+  to accept the frame and hand back the payload still masked.
 - With the `smol` feature, HTTP/2 (RFC 8441) client handshakes no longer fail
   with `DispatchGone`. hyper's HTTP/2 tasks were spawned with `tokio::spawn`,
   which has no runtime to run on under smol.
