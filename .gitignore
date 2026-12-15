@@ -1,7 +1,6 @@
 /target
 /.worktrees/
 /yawcc/target
-/Cargo.lock
 tags*
 .bacon*
 
