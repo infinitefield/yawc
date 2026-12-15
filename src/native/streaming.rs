@@ -442,6 +442,14 @@ where
         self.emit_close(Frame::close(code, err.to_string()));
     }
 
+    pub(super) fn closing(&self) -> bool {
+        self.write_half.close_sent()
+            || self
+                .obligated_sends
+                .back()
+                .is_some_and(|frame| frame.opcode == OpCode::Close)
+    }
+
     pub(super) fn poll_flush_obligated(
         &mut self,
         kind: ContextKind,

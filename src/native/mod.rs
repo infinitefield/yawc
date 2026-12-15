@@ -925,13 +925,12 @@ async fn http1_upgrade<S>(
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let host = url.host().ok_or(url::ParseError::EmptyHost)?;
-
     // A builder in an error state has no headers; `body` below returns its error.
     if builder
         .headers_ref()
         .is_some_and(|headers| !headers.contains_key(header::HOST))
     {
+        let host = url.host().ok_or(url::ParseError::EmptyHost)?;
         let host_header = match url.port() {
             Some(port) => format!("{host}:{port}"),
             None => host.to_string(),
@@ -1319,13 +1318,14 @@ where
         let this = self.get_mut();
         // RFC 6455, Section 5.5: control frames are never fragmented. `poll_ready` has
         // already sent every queued fragment, so this keeps frames in order.
-        let fragment_size = match this.fragment_layer.fragment_size {
-            Some(size) if !item.opcode.is_control() => size,
-            _ => return this.streaming.start_send_unpin(item),
+        let Some(fragment_size) = this.fragment_layer.fragment_size else {
+            return this.streaming.start_send_unpin(item);
         };
-        // Fragment the frames yourself with `Streaming`, or use `fragment_size`, not both.
         if !item.is_fin() {
             return Err(WebSocketError::InvalidFragment);
+        }
+        if item.opcode.is_control() {
+            return this.streaming.start_send_unpin(item);
         }
         this.fragment_layer
             .outgoing_fragments
@@ -1348,7 +1348,13 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<std::result::Result<(), Self::Error>> {
         let this = self.get_mut();
-        ready!(this.poll_flush_fragments(cx))?;
+        if !this.fragment_layer.outgoing_fragments.is_empty() && this.streaming.closing() {
+            // A Close reply takes precedence over unsent data.
+            ready!(this.streaming.poll_flush_obligated(ContextKind::Write, cx))?;
+            this.fragment_layer.outgoing_fragments.clear();
+        } else {
+            ready!(this.poll_flush_fragments(cx))?;
+        }
         this.streaming.poll_close_unpin(cx)
     }
 }
@@ -2719,6 +2725,18 @@ mod tests {
         )
         .await
         .expect("handshake");
+    }
+
+    #[tokio::test]
+    async fn explicit_host_allows_a_url_with_only_a_path() {
+        WebSocket::handshake_with_request(
+            "file:///chat".parse().unwrap(),
+            serve_upgrade("connection: upgrade\r\n"),
+            Options::default(),
+            HttpRequest::builder().header("host", "example.com"),
+        )
+        .await
+        .expect("caller supplied the Host header");
     }
 
     /// An invalid header on the caller's request builder is an error, not a panic.
