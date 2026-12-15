@@ -7,24 +7,16 @@
 // The wasm build compiles integration tests too, and none of this exists there.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::{
-    convert::Infallible,
-    net::{IpAddr, SocketAddr},
-};
+mod echo;
 
-use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use http_body_util::Empty;
-use hyper::{body::Incoming, server::conn::http1, service::service_fn, Request, Response};
-use hyper_util::rt::TokioIo;
+use std::net::{IpAddr, SocketAddr};
 use tokio::{
     io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
     net::{lookup_host, TcpListener, TcpStream},
     sync::mpsc,
 };
-use yawc::{
-    frame::OpCode, Frame, Options, Proxy, ReplyCode, Socks5Error, WebSocket, WebSocketError,
-};
+use yawc::{frame::OpCode, Frame, Proxy, ReplyCode, Socks5Error, WebSocket, WebSocketError};
 
 /// What the mock proxy was asked to connect to.
 #[derive(Debug, PartialEq, Eq)]
@@ -159,11 +151,6 @@ async fn read_prefixed(stream: &mut TcpStream) -> String {
     String::from_utf8(value).unwrap()
 }
 
-/// Starts an HTTP/1.1 WebSocket echo server on loopback.
-async fn spawn_echo_server() -> SocketAddr {
-    spawn_echo_server_at("127.0.0.1".parse().unwrap()).await
-}
-
 /// The address `localhost` resolves to first.
 ///
 /// A client resolving the target itself can only send the proxy one address, so this is
@@ -177,47 +164,9 @@ async fn first_localhost_address() -> IpAddr {
         .ip()
 }
 
-/// Starts an HTTP/1.1 WebSocket echo server on `ip` and returns the address it listens on.
-async fn spawn_echo_server_at(ip: IpAddr) -> SocketAddr {
-    let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let service = service_fn(handle);
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service)
-                    .with_upgrades()
-                    .await;
-            });
-        }
-    });
-
-    addr
-}
-
-/// Upgrades the request and echoes every data frame back.
-async fn handle(mut req: Request<Incoming>) -> Result<Response<Empty<Bytes>>, Infallible> {
-    let (response, fut) = WebSocket::upgrade_with_options(&mut req, Options::default()).unwrap();
-
-    tokio::spawn(async move {
-        let mut ws = fut.await.unwrap();
-        while let Some(frame) = ws.next().await {
-            if matches!(frame.opcode(), OpCode::Text | OpCode::Binary)
-                && ws.send(frame).await.is_err()
-            {
-                break;
-            }
-        }
-    });
-
-    Ok(response)
-}
-
 #[tokio::test]
 async fn echoes_through_the_proxy() {
-    let echo = spawn_echo_server().await;
+    let echo = echo::http1().await;
     let (proxy, _requested) = MockProxy::default().spawn().await;
 
     let mut ws = WebSocket::connect(format!("ws://{echo}/chat").parse().unwrap())
@@ -233,7 +182,7 @@ async fn echoes_through_the_proxy() {
 
 #[tokio::test]
 async fn socks5h_leaves_the_hostname_for_the_proxy_to_resolve() {
-    let echo = spawn_echo_server().await;
+    let echo = echo::http1().await;
     let (proxy, mut requested) = MockProxy::default().spawn().await;
 
     let url = format!("ws://localhost:{}/chat", echo.port());
@@ -255,7 +204,7 @@ async fn socks5h_leaves_the_hostname_for_the_proxy_to_resolve() {
 async fn socks5_resolves_the_hostname_before_asking_the_proxy() {
     // The echo server listens on whichever loopback address the client will resolve
     // `localhost` to, since the request can only carry one of them.
-    let echo = spawn_echo_server_at(first_localhost_address().await).await;
+    let echo = echo::http1_at(first_localhost_address().await).await;
     let (proxy, mut requested) = MockProxy::default().spawn().await;
 
     let url = format!("ws://localhost:{}/chat", echo.port());
@@ -270,7 +219,7 @@ async fn socks5_resolves_the_hostname_before_asking_the_proxy() {
 
 #[tokio::test]
 async fn a_pinned_address_is_what_the_proxy_is_asked_for() {
-    let echo = spawn_echo_server().await;
+    let echo = echo::http1().await;
     let (proxy, mut requested) = MockProxy::default().spawn().await;
 
     let _ws = WebSocket::connect("ws://example.invalid/chat".parse().unwrap())
@@ -284,7 +233,7 @@ async fn a_pinned_address_is_what_the_proxy_is_asked_for() {
 
 #[tokio::test]
 async fn credentials_from_the_url_are_accepted() {
-    let echo = spawn_echo_server().await;
+    let echo = echo::http1().await;
     let (proxy, _requested) = MockProxy {
         credentials: Some(Credentials {
             username: "user".to_string(),
@@ -311,7 +260,7 @@ async fn credentials_from_the_url_are_accepted() {
 
 #[tokio::test]
 async fn wrong_credentials_fail_the_connection() {
-    let echo = spawn_echo_server().await;
+    let echo = echo::http1().await;
     let (proxy, _requested) = MockProxy {
         credentials: Some(Credentials {
             username: "user".to_string(),
@@ -339,7 +288,7 @@ async fn wrong_credentials_fail_the_connection() {
 
 #[tokio::test]
 async fn a_refused_tunnel_surfaces_as_a_typed_error() {
-    let echo = spawn_echo_server().await;
+    let echo = echo::http1().await;
     let (proxy, _requested) = MockProxy {
         reply: 5,
         ..MockProxy::default()
@@ -367,23 +316,9 @@ async fn a_refused_tunnel_surfaces_as_a_typed_error() {
 #[cfg(feature = "http2")]
 #[tokio::test]
 async fn the_http2_handshake_also_goes_through_the_proxy() {
-    use hyper::server::conn::http2;
-    use hyper_util::rt::TokioExecutor;
-    use yawc::HttpVersion;
+    use yawc::{HttpVersion, Options};
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let echo = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let _ = http2::Builder::new(TokioExecutor::new())
-                    .enable_connect_protocol()
-                    .serve_connection(TokioIo::new(stream), service_fn(handle))
-                    .await;
-            });
-        }
-    });
-
+    let echo = echo::http2(Options::default(), true).await;
     let (proxy, mut requested) = MockProxy::default().spawn().await;
 
     let mut ws = WebSocket::connect(format!("ws://{echo}/chat").parse().unwrap())

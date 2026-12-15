@@ -7,94 +7,13 @@
 // The wasm build compiles integration tests too, and none of this exists there.
 #![cfg(all(feature = "http2", not(target_arch = "wasm32")))]
 
-use std::{convert::Infallible, net::SocketAddr};
+mod echo;
 
-use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use http_body_util::Empty;
-use hyper::{
-    body::Incoming,
-    server::conn::{http1, http2},
-    service::service_fn,
-    Request, Response,
-};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use tokio::net::TcpListener;
+use std::net::SocketAddr;
 use yawc::{
     close::CloseCode, frame::OpCode, Frame, HttpVersion, HttpWebSocket, Options, WebSocket,
 };
-
-/// Starts an HTTP/2 echo server and returns the address it is listening on.
-///
-/// `enable_connect_protocol` is what makes the server advertise
-/// `SETTINGS_ENABLE_CONNECT_PROTOCOL`; without it hyper rejects extended CONNECT before
-/// the handler ever sees the request.
-async fn spawn_echo_server(options: Options) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let options = options.clone();
-
-            tokio::spawn(async move {
-                let service = service_fn(move |req| handle(req, options.clone()));
-                let _ = http2::Builder::new(TokioExecutor::new())
-                    .enable_connect_protocol()
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
-            });
-        }
-    });
-
-    addr
-}
-
-/// Upgrades an extended CONNECT request and echoes every data frame back.
-async fn handle(
-    mut req: Request<Incoming>,
-    options: Options,
-) -> Result<Response<Empty<Bytes>>, Infallible> {
-    let (response, fut) = WebSocket::upgrade_with_options(&mut req, options).unwrap();
-
-    tokio::spawn(async move {
-        let mut ws = fut.await.unwrap();
-        // Close is acknowledged automatically, but the reply is only written on the next
-        // poll, so the loop runs until the stream ends rather than breaking on Close.
-        while let Some(frame) = ws.next().await {
-            if matches!(frame.opcode(), OpCode::Text | OpCode::Binary)
-                && ws.send(frame).await.is_err()
-            {
-                break;
-            }
-        }
-    });
-
-    Ok(response)
-}
-
-/// Starts an HTTP/1.1 echo server, for checking the version selection falls back cleanly.
-async fn spawn_http1_echo_server() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let service = service_fn(|req| handle(req, Options::default()));
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service)
-                    .with_upgrades()
-                    .await;
-            });
-        }
-    });
-
-    addr
-}
 
 /// Connects to `addr` over HTTP/2 prior knowledge.
 async fn connect(addr: SocketAddr, options: Options) -> yawc::Result<HttpWebSocket> {
@@ -115,7 +34,7 @@ async fn connect_with(
 
 #[tokio::test]
 async fn echoes_text_and_binary() {
-    let addr = spawn_echo_server(Options::default()).await;
+    let addr = echo::http2(Options::default(), true).await;
     let mut ws = connect(addr, Options::default()).await.unwrap();
 
     ws.send(Frame::text("hello over h2")).await.unwrap();
@@ -136,7 +55,7 @@ async fn echoes_payload_larger_than_one_h2_frame() {
     let payload = vec![0xa5_u8; 256 * 1024];
     let options = Options::default().with_limits(1024 * 1024, 4 * 1024 * 1024);
 
-    let addr = spawn_echo_server(options.clone()).await;
+    let addr = echo::http2(options.clone(), true).await;
     let mut ws = connect(addr, options).await.unwrap();
 
     ws.send(Frame::binary(payload.clone())).await.unwrap();
@@ -151,7 +70,7 @@ async fn echoes_payload_larger_than_one_h2_frame() {
 async fn echoes_with_permessage_deflate() {
     let options = Options::default().with_balanced_compression();
 
-    let addr = spawn_echo_server(options.clone()).await;
+    let addr = echo::http2(options.clone(), true).await;
     let mut ws = connect(addr, options).await.unwrap();
 
     // Highly compressible, so this exercises the deflate path rather than the
@@ -166,7 +85,7 @@ async fn echoes_with_permessage_deflate() {
 
 #[tokio::test]
 async fn many_messages_in_sequence() {
-    let addr = spawn_echo_server(Options::default()).await;
+    let addr = echo::http2(Options::default(), true).await;
     let mut ws = connect(addr, Options::default()).await.unwrap();
 
     for i in 0..100 {
@@ -180,7 +99,7 @@ async fn many_messages_in_sequence() {
 
 #[tokio::test]
 async fn completes_the_close_handshake() {
-    let addr = spawn_echo_server(Options::default()).await;
+    let addr = echo::http2(Options::default(), true).await;
     let mut ws = connect(addr, Options::default()).await.unwrap();
 
     ws.send(Frame::close(CloseCode::Normal, b"bye"))
@@ -196,7 +115,7 @@ async fn completes_the_close_handshake() {
 async fn one_connection_carries_concurrent_websockets() {
     // Each connect() opens its own HTTP/2 connection, but they share one server task and
     // must not interfere.
-    let addr = spawn_echo_server(Options::default()).await;
+    let addr = echo::http2(Options::default(), true).await;
 
     let mut sockets = Vec::new();
     for _ in 0..4 {
@@ -216,19 +135,7 @@ async fn one_connection_carries_concurrent_websockets() {
 #[tokio::test]
 async fn server_without_connect_protocol_is_reported_clearly() {
     // Same server, but never advertising SETTINGS_ENABLE_CONNECT_PROTOCOL.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let service = service_fn(|req| handle(req, Options::default()));
-                let _ = http2::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
-            });
-        }
-    });
+    let addr = echo::http2(Options::default(), false).await;
 
     let err = match connect(addr, Options::default()).await {
         Ok(_) => panic!("handshake unexpectedly succeeded without extended CONNECT support"),
@@ -243,7 +150,7 @@ async fn server_without_connect_protocol_is_reported_clearly() {
 
 #[tokio::test]
 async fn ping_is_answered_with_a_pong() {
-    let addr = spawn_echo_server(Options::default()).await;
+    let addr = echo::http2(Options::default(), true).await;
     let mut ws = connect(addr, Options::default()).await.unwrap();
 
     ws.send(Frame::ping(&b"knock"[..])).await.unwrap();
@@ -257,7 +164,7 @@ async fn ping_is_answered_with_a_pong() {
 async fn http1_version_uses_the_upgrade_handshake() {
     // Selecting a version routes through the same builder as HTTP/2 but must still speak
     // the RFC 6455 handshake, against a server that only knows HTTP/1.1.
-    let addr = spawn_http1_echo_server().await;
+    let addr = echo::http1().await;
     let mut ws = connect_with(addr, Options::default(), HttpVersion::Http1)
         .await
         .unwrap();
@@ -274,7 +181,7 @@ async fn the_default_version_is_http1() {
     // onto the RFC 8441 path.
     assert_eq!(HttpVersion::default(), HttpVersion::Http1);
 
-    let addr = spawn_http1_echo_server().await;
+    let addr = echo::http1().await;
     let mut ws = connect_with(addr, Options::default(), HttpVersion::default())
         .await
         .unwrap();
@@ -287,7 +194,7 @@ async fn the_default_version_is_http1() {
 
 #[tokio::test]
 async fn http1_version_carries_compression() {
-    let addr = spawn_http1_echo_server().await;
+    let addr = echo::http1().await;
     let options = Options::default().with_balanced_compression();
 
     let mut ws = connect_with(addr, options, HttpVersion::Http1)
@@ -303,7 +210,7 @@ async fn http1_version_carries_compression() {
 
 #[tokio::test]
 async fn http2_against_an_http1_server_fails_rather_than_hanging() {
-    let addr = spawn_http1_echo_server().await;
+    let addr = echo::http1().await;
 
     let result = connect_with(addr, Options::default(), HttpVersion::Http2).await;
 
@@ -315,7 +222,7 @@ async fn http2_against_an_http1_server_fails_rather_than_hanging() {
 
 #[tokio::test]
 async fn fragmented_message_is_reassembled() {
-    let addr = spawn_echo_server(Options::default()).await;
+    let addr = echo::http2(Options::default(), true).await;
     let ws = connect(addr, Options::default()).await.unwrap();
     let mut streaming = ws.into_streaming();
 

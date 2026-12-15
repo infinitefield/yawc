@@ -17,19 +17,12 @@ fn large_payload() -> Bytes {
     Bytes::from(format!("{{\"bids\":[{}]}}", levels.join(",")))
 }
 
-/// Which side of the connection sends the large messages.
-#[derive(Clone, Copy, Debug)]
-enum Sender {
-    Client,
-    Server,
-}
-
 /// Allocations while one side sends and the other receives the last 16 of 48 large
 /// messages, the sender fragmenting them into `fragment`-sized frames if set.
 async fn message_allocations(
     options: Options,
     extensions: Option<&str>,
-    sender: Sender,
+    sender: Role,
     fragment: Option<usize>,
 ) -> usize {
     let sender_options = match fragment {
@@ -37,8 +30,8 @@ async fn message_allocations(
         None => options.clone(),
     };
     let (client_options, server_options) = match sender {
-        Sender::Client => (sender_options, options),
-        Sender::Server => (options, sender_options),
+        Role::Client => (sender_options, options),
+        Role::Server => (options, sender_options),
     };
     // Room for a whole message, so a send completes before its receive.
     let (client_io, server_io) = duplex(1 << 20);
@@ -49,8 +42,8 @@ async fn message_allocations(
         WebSocket::from_stream_with_extensions(client_io, Role::Client, extensions, client_options)
             .expect("the client accepts options");
     let (mut tx, mut rx) = match sender {
-        Sender::Client => (client, server),
-        Sender::Server => (server, client),
+        Role::Client => (client, server),
+        Role::Server => (server, client),
     };
     let payload = large_payload();
     let mut allocations = 0;
@@ -81,12 +74,12 @@ async fn large_messages_reuse_retained_buffers() {
         ),
         (None, Options::default().without_compression()),
     ] {
-        for sender in [Sender::Client, Sender::Server] {
+        for sender in [Role::Client, Role::Server] {
             for fragment in [None, Some(16 * 1024)] {
                 let default = message_allocations(base.clone(), extensions, sender, fragment).await;
                 assert!(
                     default > 0,
-                    "the default gives grown buffers away ({extensions:?}, {sender:?}, {fragment:?})"
+                    "the default gives grown buffers away ({extensions:?}, {sender}, {fragment:?})"
                 );
                 let retained = message_allocations(
                     base.clone().with_retained_buffer_limit(payload_len),
@@ -97,7 +90,7 @@ async fn large_messages_reuse_retained_buffers() {
                 .await;
                 assert_eq!(
                     retained, 0,
-                    "retained buffers allocated per message ({extensions:?}, {sender:?}, {fragment:?})"
+                    "retained buffers allocated per message ({extensions:?}, {sender}, {fragment:?})"
                 );
             }
         }

@@ -5,29 +5,16 @@
 //! This file holds a single test because the counting allocator is process-wide.
 mod common;
 
-use bytes::Bytes;
+#[path = "common/payload.rs"]
+mod payload;
 use futures::{SinkExt, StreamExt};
+use payload::large_payload;
 use tokio::io::duplex;
 use yawc::{Frame, Options, Role, WebSocket};
 
-const LARGE_SIZE: usize = 256 * 1024;
 /// Room for allocator noise. Keeping the buffers a large message grew costs both
 /// connections well over 1 MiB.
 const MAX_KEPT_BYTES: isize = 32 * 1024;
-
-/// Text that compresses about as well as JSON does, so deflate output stays large.
-fn large_payload() -> Bytes {
-    let mut state = 0x2545_f491_4f6c_dd1d_u64;
-    let text: String = (0..LARGE_SIZE / 16)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            format!("{state:016x}")
-        })
-        .collect();
-    Bytes::from(text)
-}
 
 #[tokio::test]
 async fn buffers_shrink_after_a_large_message() {
