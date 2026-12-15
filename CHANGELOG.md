@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `size`, so large messages handled one at a time stop allocating. Default
   `None` keeps the previous behavior.
 
+### Changed
+
+- `Cargo.lock` is committed, so CI and contributors build with the dependency
+  versions the tests last passed with. Downstream crates are not affected.
+
 ### Fixed
 
 - A connection sends a Close frame before failing on a message that breaks the
