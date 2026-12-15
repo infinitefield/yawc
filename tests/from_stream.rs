@@ -270,3 +270,40 @@ async fn invalid_close_frames_receive_one_error_reply() {
         }
     }
 }
+
+#[tokio::test]
+async fn auto_fragmentation_rejects_non_final_control_frames() {
+    let (mut client, _peer) = pair(Options::default().with_max_fragment_size(1));
+    for frame in [
+        Frame::ping("ab"),
+        Frame::pong("ab"),
+        Frame::close(CloseCode::Normal, ""),
+    ] {
+        assert!(matches!(
+            client.send(frame.with_fin(false)).await,
+            Err(WebSocketError::InvalidFragment)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn closing_never_writes_queued_fragments_after_a_close_reply() {
+    for flush_reply in [false, true] {
+        let (io, mut peer) = duplex(1024);
+        let options = Options::default().with_max_fragment_size(1);
+        let mut server = WebSocket::from_stream(io, Role::Server, options).unwrap();
+        server.feed(Frame::binary("ab")).await.unwrap();
+        peer.write_all(b"\x88\x82\0\0\0\0\x03\xe9").await.unwrap();
+        assert_eq!(server.next_frame().await.unwrap().opcode(), OpCode::Close);
+        if flush_reply {
+            assert!(matches!(
+                server.next_frame().await,
+                Err(WebSocketError::ConnectionClosed)
+            ));
+        }
+        server.close().await.unwrap();
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"\x88\x02\x03\xe9");
+    }
+}
