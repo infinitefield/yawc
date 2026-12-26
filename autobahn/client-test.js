@@ -54,7 +54,7 @@ try {
       -v ${pwd}/fuzzingserver.json:/fuzzingserver.json:ro \
       -v ${pwd}/reports:/reports \
       -p 9001:9001 \
-      --rm ${AUTOBAHN_TESTSUITE_DOCKER} \
+      ${AUTOBAHN_TESTSUITE_DOCKER} \
       wstest -m fuzzingserver -s fuzzingserver.json`;
 
     // sleep long because it might take a while to pull the files
@@ -87,8 +87,14 @@ try {
   );
 
   Deno.exitCode = failedtests.length === 0 ? 0 : 1;
+} catch (error) {
+  // Show whether the server died, and why, before its container is removed.
+  await $`docker inspect --format "running={{.State.Running}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}" ${CONTAINER_NAME}`
+    .noThrow();
+  await $`docker logs --tail 50 ${CONTAINER_NAME}`.noThrow();
+  throw error;
 } finally {
-  if (await containerRunning(CONTAINER_NAME)) {
-    await $`docker stop ${CONTAINER_NAME}`;
+  if (await containerExists(CONTAINER_NAME)) {
+    await $`docker rm --force ${CONTAINER_NAME}`;
   }
 }
