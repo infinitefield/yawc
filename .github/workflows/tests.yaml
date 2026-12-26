@@ -86,3 +86,11 @@ jobs:
         timeout-minutes: 40
         run: |
           deno run -A --unstable autobahn/server-test.js zlib
+      - name: Show why an Autobahn container stopped
+        if: failure() && matrix.os == 'ubuntu-latest'
+        # A container that is killed reports only exit code 137. The kernel log says
+        # whether memory ran out and how much each process used.
+        run: |
+          free -m
+          docker events --since 60m --until 0s --filter type=container
+          sudo dmesg | tail -n 200
