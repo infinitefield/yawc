@@ -445,13 +445,17 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<std::result::Result<(), Self::Error>> {
         let this = self.get_mut();
-        if !this.outgoing.is_empty() && this.streaming.closing() {
+        let flushed = if !this.outgoing.is_empty() && this.streaming.closing() {
             // A Close reply takes precedence over unsent data.
-            ready!(this.streaming.poll_flush_obligated(ContextKind::Write, cx))?;
-            this.outgoing.clear();
+            ready!(this.streaming.poll_flush_obligated(ContextKind::Write, cx))
         } else {
-            ready!(this.poll_flush_fragments(cx))?;
+            ready!(this.poll_flush_fragments(cx))
+        };
+        // A failed write does not stop the close, here or in `WriteHalf::poll_close`.
+        if let Err(err) = flushed {
+            log::debug!("closing with unsent frames: {err}");
         }
+        this.outgoing.clear();
         this.streaming.poll_close_unpin(cx)
     }
 }
