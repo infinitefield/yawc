@@ -308,6 +308,21 @@ async fn closing_never_writes_queued_fragments_after_a_close_reply() {
     }
 }
 
+/// A write error on a fragment left in the queue does not stop the close, as with a write
+/// error on the Close frame.
+#[tokio::test]
+async fn closing_succeeds_when_queued_fragments_cannot_be_written() {
+    let (io, peer) = duplex(64);
+    let options = Options::default()
+        .with_max_fragment_size(16)
+        .with_backpressure_boundary(16);
+    let mut client = WebSocket::from_stream(io, Role::Client, options).unwrap();
+    client.feed(Frame::binary(vec![0; 1024])).await.unwrap();
+    drop(peer);
+    client.close().await.unwrap();
+    client.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn automatic_fragments_keep_the_mask_and_only_the_last_finishes() {
     let (io, mut peer) = duplex(128);
