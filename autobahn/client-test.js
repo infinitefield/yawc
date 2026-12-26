@@ -6,6 +6,10 @@ const pwd = new URL(".", import.meta.url).pathname;
 const AUTOBAHN_TESTSUITE_DOCKER =
   "crossbario/autobahn-testsuite:25.10.1@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074";
 
+// PyPy picks its nursery size from the CPU cache, and the memory wstest uses grows
+// with it. Without a fixed size, wstest can fill a 16 GB runner and get killed.
+const PYPY_GC_NURSERY = "1M";
+
 const CONTAINER_NAME = "fuzzingserver";
 const CLIENT_EXE = "target/release/examples/autobahn_client";
 const WITH_ZLIB = Deno.args[0] === "zlib";
@@ -54,6 +58,7 @@ try {
       -v ${pwd}/fuzzingserver.json:/fuzzingserver.json:ro \
       -v ${pwd}/reports:/reports \
       -p 9001:9001 \
+      --env PYPY_GC_NURSERY=${PYPY_GC_NURSERY} \
       ${AUTOBAHN_TESTSUITE_DOCKER} \
       wstest -m fuzzingserver -s fuzzingserver.json`;
 

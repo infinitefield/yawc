@@ -4,6 +4,10 @@ import { sleep } from "https://deno.land/x/sleep/mod.ts";
 const AUTOBAHN_TESTSUITE_DOCKER =
   "crossbario/autobahn-testsuite:25.10.1@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074";
 
+// PyPy picks its nursery size from the CPU cache, and the memory wstest uses grows
+// with it. Without a fixed size, wstest can fill a 16 GB runner and get killed.
+const PYPY_GC_NURSERY = "1M";
+
 const pwd = new URL(".", import.meta.url).pathname;
 
 // Accept optional feature flag from command line (e.g., "zlib")
@@ -78,6 +82,7 @@ if (await containerExists(CONTAINER_NAME)) {
     `-v ${pwd}/reports:/reports`,
     `-p 9002:9002`,
     networkArgs,
+    `--env PYPY_GC_NURSERY=${PYPY_GC_NURSERY}`,
     "--rm",
     AUTOBAHN_TESTSUITE_DOCKER,
     "wstest -m fuzzingclient -s fuzzingclient.json",
