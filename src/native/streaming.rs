@@ -155,6 +155,9 @@ impl WakeProxy {
 /// The buffer size tokio-util starts `Framed` with, used when none is configured.
 const DEFAULT_BUFFER_CAPACITY: usize = 8 * 1024;
 
+/// The most a large backpressure boundary adds to a borrowed write buffer.
+const MAX_BORROWED_FOR_BOUNDARY: usize = 64 * 1024;
+
 /// Low-level streaming WebSocket connection with manual fragment control.
 ///
 /// `Streaming` provides direct access to WebSocket frames without automatic
@@ -263,6 +266,10 @@ pub struct Streaming<S> {
     write_buffer_retained: usize,
     // the write buffer grew past its usual size and is replaced once flushed
     write_buffer_grown: bool,
+    // drained buffers go back to the thread's pool instead of staying here
+    pools_buffers: bool,
+    // size of the write buffers borrowed from the pool
+    pooled_write_capacity: usize,
 }
 
 impl<S> Streaming<S>
@@ -291,6 +298,25 @@ where
             framed.set_backpressure_boundary(boundary);
         }
 
+        let read_buffer_capacity = negotiated
+            .read_buffer_capacity
+            .unwrap_or(DEFAULT_BUFFER_CAPACITY);
+        let write_buffer_capacity = negotiated
+            .write_buffer_capacity
+            .unwrap_or(DEFAULT_BUFFER_CAPACITY);
+        let read_buffer_retained = negotiated.retained_buffer_limit.unwrap_or(0);
+        // Room for the frames that collect between flushes. The boundary is a threshold
+        // and can be any size, so it only counts up to a limit.
+        let pooled_write_capacity = negotiated.write_buffer_capacity.unwrap_or_else(|| {
+            framed
+                .backpressure_boundary()
+                .clamp(DEFAULT_BUFFER_CAPACITY, MAX_BORROWED_FOR_BOUNDARY)
+        });
+        // `Options::retained_buffer_limit` asks for grown buffers to stay with the
+        // connection.
+        let pools_buffers = read_buffer_retained == 0
+            && read_buffer_capacity.max(pooled_write_capacity) <= buffer_pool::MAX_CAPACITY;
+
         Self {
             stream: framed,
             read_half: ReadHalf::new(),
@@ -308,18 +334,16 @@ where
                 .map(CompressionConfig::decompressor),
             max_payload_read: negotiated.max_payload_read,
             compression_threshold: negotiated.compression_threshold,
-            read_buffer_capacity: negotiated
-                .read_buffer_capacity
-                .unwrap_or(DEFAULT_BUFFER_CAPACITY),
-            read_buffer_retained: negotiated.retained_buffer_limit.unwrap_or(0),
+            read_buffer_capacity,
+            read_buffer_retained,
             read_buffer_grown: false,
             write_buffer_retained: negotiated
                 .retained_buffer_limit
                 .map_or(0, |limit| limit.saturating_add(MAX_HEAD_SIZE)),
-            write_buffer_capacity: negotiated
-                .write_buffer_capacity
-                .unwrap_or(DEFAULT_BUFFER_CAPACITY),
+            write_buffer_capacity,
             write_buffer_grown: false,
+            pools_buffers,
+            pooled_write_capacity,
         }
     }
 
@@ -423,7 +447,7 @@ where
             self.read_buffer_grown = true;
         }
         if self.read_buffer_grown {
-            let pooled = self.pools_buffers();
+            let pooled = self.pools_buffers;
             let buffer = self.stream.read_buffer_mut();
             if pooled && buffer.is_empty() {
                 // The next read borrows a buffer of the usual size.
@@ -442,13 +466,13 @@ where
             return;
         }
         let grown = std::mem::take(&mut self.write_buffer_grown);
-        if !self.pools_buffers() {
+        if !self.pools_buffers {
             if grown {
                 set_capacity(self.stream.write_buffer_mut(), self.write_buffer_capacity);
             }
             return;
         }
-        let capacity = self.pooled_write_capacity();
+        let capacity = self.pooled_write_capacity;
         let buffer = self.stream.write_buffer_mut();
         if !grown {
             buffer_pool::give_back(buffer, capacity);
@@ -460,21 +484,8 @@ where
         }
     }
 
-    /// Whether this connection returns drained buffers to the thread's pool.
-    ///
-    /// [`Options::retained_buffer_limit`] asks for grown buffers to stay with the
-    /// connection, so such a connection keeps its own.
-    fn pools_buffers(&self) -> bool {
-        self.read_buffer_retained == 0
-    }
-
-    fn pooled_write_capacity(&self) -> usize {
-        self.write_buffer_capacity
-            .max(self.stream.backpressure_boundary())
-    }
-
     fn borrow_read_buffer(&mut self) {
-        if self.pools_buffers() {
+        if self.pools_buffers {
             let capacity = self.read_buffer_capacity;
             let buffer = self.stream.read_buffer_mut();
             if buffer.capacity() == 0 {
@@ -487,15 +498,15 @@ where
     }
 
     fn give_back_read_buffer(&mut self) {
-        if self.pools_buffers() {
+        if self.pools_buffers {
             let capacity = self.read_buffer_capacity;
             buffer_pool::give_back(self.stream.read_buffer_mut(), capacity);
         }
     }
 
     fn borrow_write_buffer(&mut self) {
-        if self.pools_buffers() {
-            let capacity = self.pooled_write_capacity();
+        if self.pools_buffers {
+            let capacity = self.pooled_write_capacity;
             let buffer = self.stream.write_buffer_mut();
             if buffer.capacity() == 0 {
                 *buffer = buffer_pool::borrow(capacity);

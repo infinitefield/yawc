@@ -30,8 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Connections on a thread share their socket buffers: each returns its read and
   write buffer once drained, and borrows one when it next has data. Idle
   connections use less memory, and servers with many busy connections use less
-  CPU. Each thread keeps at most 8 free buffers. Connections with
-  `with_retained_buffer_limit` keep their own buffers, as before.
+  CPU. Each thread keeps at most 8 free buffers. Connections with a
+  `with_retained_buffer_limit` above 0, or with a read or write buffer capacity
+  above 256 KiB, keep their own buffers, as before.
 - `Cargo.lock` is committed, so CI and contributors build with the dependency
   versions the tests last passed with. Downstream crates are not affected.
 

@@ -10,6 +10,13 @@ use bytes::BytesMut;
 /// Buffers kept per thread. Connections waiting on a partial frame keep theirs.
 const MAX_FREE: usize = 8;
 
+/// The largest buffer worth keeping. Connections configured with larger ones keep their
+/// own, so a thread never holds more than `MAX_FREE` times this.
+pub(super) const MAX_CAPACITY: usize = 256 * 1024;
+
+/// Buffers up to this size are kept whatever capacity they were requested with.
+const SMALL: usize = 8 * 1024;
+
 /// A free buffer and the capacity it was requested with.
 struct Free {
     capacity: usize,
@@ -37,7 +44,12 @@ pub(super) fn borrow(capacity: usize) -> BytesMut {
     .unwrap_or_else(|| BytesMut::with_capacity(capacity))
 }
 
-/// Takes back an empty `buffer`, unless a payload still shares its allocation.
+/// Takes back an empty `buffer` that has room for `capacity` bytes again.
+///
+/// It stays with the connection while a payload holds the memory it needs. A buffer that
+/// grew far past `capacity`, for a large frame or reply, is freed: the pool would keep it
+/// long after the connection is gone. Collecting a partial frame can double a buffer
+/// twice, so up to four times `capacity` is normal.
 ///
 /// When the pool is full the buffer returned longest ago is freed, so connections
 /// using one capacity cannot fill the pool for good with buffers no one else can use.
@@ -47,6 +59,9 @@ pub(super) fn give_back(buffer: &mut BytesMut, capacity: usize) {
         return;
     }
     let buffer = std::mem::take(buffer);
+    if buffer.capacity() > capacity.saturating_mul(4).clamp(SMALL, MAX_CAPACITY) {
+        return;
+    }
     // The pool is gone while the thread exits; the buffer is then freed instead.
     let _ = FREE.try_with(|free| {
         let mut free = free.borrow_mut();
