@@ -189,6 +189,7 @@ rustls = { version = "0.23", features = ["ring"] }
 futures-rustls = "0.26"
 rustls-native-certs = "0.8"
 rustls-pki-types = "1.0"
+rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "ring"] }
 
 [[bench]]
 name = "performance"
