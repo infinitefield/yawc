@@ -68,6 +68,8 @@ struct Client {
     fragmented: bool,
     telemetry: Option<TelemetryExpected>,
     latencies: Vec<u64>,
+    /// Time between batches, or `None` to send each one as soon as the last is answered.
+    period: Option<Duration>,
 }
 
 struct TelemetryExpected {
@@ -80,7 +82,20 @@ struct TelemetryExpected {
 impl Client {
     async fn connect(address: &str, size: usize, window: usize, kind: MessageKind) -> Result<Self> {
         let mut stream: Box<dyn Transport> = if let Some(path) = address.strip_prefix("unix:") {
-            Box::new(UnixStream::connect(path).await?)
+            // A full listen backlog makes a Unix connect fail with EAGAIN instead of waiting.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match UnixStream::connect(path).await {
+                    Ok(stream) => break Box::new(stream),
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(1)).await
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
         } else {
             let address: SocketAddr = address.parse()?;
             let stream = TcpStream::connect(address).await?;
@@ -139,6 +154,10 @@ impl Client {
             fragmented: matches!(kind, MessageKind::FragmentedBinary),
             telemetry,
             latencies: Vec::with_capacity(16384),
+            period: match env::var("BENCH_BATCHES_PER_SECOND") {
+                Ok(rate) => Some(Duration::from_secs_f64(1.0 / rate.parse::<f64>()?)),
+                Err(_) => None,
+            },
         })
     }
 
@@ -217,9 +236,25 @@ impl Client {
 
     async fn phase(&mut self, deadline: Instant, measure: bool) -> Result<u64> {
         let mut batches = 0;
+        if let Some(period) = self.period {
+            // Spread the connections over one period. Time each batch from when it was
+            // due, so a slow reply also counts against the batches it holds back.
+            let mut due = Instant::now() + period.mul_f64(random());
+            while due < deadline {
+                tokio::time::sleep_until(due.into()).await;
+                self.batch().await?;
+                if measure {
+                    self.latencies.push(due.elapsed().as_nanos() as u64);
+                }
+                batches += 1;
+                due += period;
+            }
+            return Ok(batches * self.window as u64);
+        }
         while Instant::now() < deadline {
-            let sample = measure && batches % 64 == 0;
-            let start = sample.then(Instant::now);
+            // Every batch counts. Sampling a few would overweight the burst when all
+            // connections start at once.
+            let start = measure.then(Instant::now);
             self.batch().await?;
             if let Some(start) = start {
                 self.latencies.push(start.elapsed().as_nanos() as u64);
@@ -266,8 +301,10 @@ async fn main() -> Result<()> {
     let mut clients =
         try_join_all((0..connections).map(|_| Client::connect(address, size, window, kind)))
             .await?;
+    // Lets a runner start its counters once every connection is open.
+    eprintln!("CONNECTED");
     let deadline = Instant::now() + warmup;
-    tokio::time::timeout(
+    let warmup_counts = tokio::time::timeout(
         warmup + Duration::from_secs(10),
         try_join_all(clients.iter_mut().map(|c| c.phase(deadline, false))),
     )
@@ -284,16 +321,22 @@ async fn main() -> Result<()> {
     .context("measurement stalled")??;
     let elapsed = start.elapsed().as_secs_f64();
     let cpu = cpu_seconds()? - cpu;
+    // How evenly the server treats its connections.
+    let slowest = counts.iter().min().copied().unwrap_or(0);
+    let fastest = counts.iter().max().copied().unwrap_or(0);
     let mut latencies: Vec<_> = clients.into_iter().flat_map(|c| c.latencies).collect();
     latencies.sort_unstable();
     let messages: u64 = counts.iter().sum();
     println!(
         "{}",
         json!({
-            "messages": messages, "seconds": elapsed, "messages_per_second": messages as f64 / elapsed,
+            "messages": messages, "warmup_messages": warmup_counts.iter().sum::<u64>(), "seconds": elapsed, "messages_per_second": messages as f64 / elapsed,
             "client_cpu_fraction": cpu / elapsed, "latency_samples": latencies.len(),
             "batch_rtt_p50_us": latencies[latencies.len() / 2] as f64 / 1000.0,
             "batch_rtt_p99_us": latencies[latencies.len() * 99 / 100] as f64 / 1000.0,
+            "batch_rtt_p999_us": latencies[latencies.len() * 999 / 1000] as f64 / 1000.0,
+            "batch_rtt_max_us": latencies[latencies.len() - 1] as f64 / 1000.0,
+            "slowest_connection_messages": slowest, "fastest_connection_messages": fastest,
         })
     );
     Ok(())

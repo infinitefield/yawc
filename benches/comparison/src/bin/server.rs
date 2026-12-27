@@ -198,8 +198,20 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     Ok(())
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+/// Runs on one thread unless `BENCH_WORKERS` asks for a multi-threaded runtime.
+fn main() -> Result<()> {
+    let mut builder = match env::var("BENCH_WORKERS") {
+        Ok(workers) => {
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.worker_threads(workers.parse()?);
+            builder
+        }
+        Err(_) => tokio::runtime::Builder::new_current_thread(),
+    };
+    builder.enable_all().build()?.block_on(serve())
+}
+
+async fn serve() -> Result<()> {
     let mut args = env::args().skip(1);
     let library = match args.next().as_deref() {
         Some("yawc") => Library::Yawc,

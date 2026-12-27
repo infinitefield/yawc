@@ -35,6 +35,9 @@ CASES = [
     (16, 1024, 1, "telemetry-binary"),
     (16, 1024, 16, "telemetry-binary"),
     (16, 20, 16, "telemetry-binary"),
+    (1000, 20, 1, "binary"),
+    (1000, 1024, 1, "binary"),
+    (1000, 1024, 16, "binary"),
 ]
 
 

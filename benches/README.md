@@ -177,11 +177,17 @@ can survive subsequent reads and move between tasks.
 The runner randomizes case order and saves every repetition, binary hashes,
 dependency versions, client CPU use, server CPU use including warmup, and sampled
 batch RTT percentiles. RTT includes queueing and client work; it is not isolated
-server latency. Each worker samples one batch in 64. Percentiles stay per worker.
+server latency. Every batch is timed. Percentiles stay per worker. Results from
+before this change sampled one batch in 64, starting with the first, which
+overweights the burst when all connections start at once.
 Check client CPU use before interpreting throughput as a server limit.
 Results describe local plaintext echo and telemetry aggregation, not TLS,
 compression, handshakes, WAN latency, or multicore scaling. Background load
 can affect these measurements.
+
+Two environment variables change a manual run of the `server` and `load`
+binaries: `BENCH_WORKERS=4` runs the Rust servers on a multi-threaded runtime,
+and `BENCH_BATCHES_PER_SECOND=30` makes each connection send at that fixed rate.
 
 Preserve the original server before editing yawc, then compare both binaries
 in the same randomized run:
