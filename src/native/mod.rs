@@ -1,5 +1,6 @@
 //! Native WebSocket connections and handshakes.
 
+mod buffer_pool;
 mod builder;
 mod handshake;
 #[cfg(feature = "http2")]

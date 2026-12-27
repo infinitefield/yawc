@@ -72,7 +72,7 @@ use crate::{
     Frame, OpCode, ReadHalf, Result, Role, WebSocketError, WriteHalf,
 };
 
-use super::options::Negotiation;
+use super::{buffer_pool, options::Negotiation};
 
 /// Type of context for wake operations in the WebSocket stream.
 ///
@@ -345,7 +345,10 @@ where
     ///
     /// See [`examples/streaming.rs`](https://github.com/infinitefield/yawc/blob/master/examples/streaming.rs)
     /// for a complete example of using `split_stream()` for low-level frame processing.
-    pub unsafe fn split_stream(self) -> (Framed<S, Codec>, ReadHalf, WriteHalf) {
+    pub unsafe fn split_stream(mut self) -> (Framed<S, Codec>, ReadHalf, WriteHalf) {
+        // `Framed` expects both buffers to be allocated.
+        self.borrow_read_buffer();
+        self.borrow_write_buffer();
         (self.stream, self.read_half, self.write_half)
     }
 
@@ -378,6 +381,7 @@ where
         max_read_buffer: usize,
     ) -> Poll<Result<Frame>> {
         let res = if self.stream.read_buffer().is_empty() {
+            self.borrow_read_buffer();
             self.wake_proxy.set_waker(ContextKind::Read, cx.waker());
             self.wake_proxy
                 .with_context(|cx| self.read_half.poll_frame(&mut self.stream, cx))
@@ -393,6 +397,9 @@ where
                 self.on_frame(frame, max_read_buffer)
             })
         });
+        if res.is_pending() {
+            self.give_back_read_buffer();
+        }
         match &res {
             Poll::Pending | Poll::Ready(Err(WebSocketError::ConnectionClosed)) => {
                 ready!(self.poll_flush_obligated(ContextKind::Read, cx))?;
@@ -416,8 +423,13 @@ where
             self.read_buffer_grown = true;
         }
         if self.read_buffer_grown {
+            let pooled = self.pools_buffers();
             let buffer = self.stream.read_buffer_mut();
-            if buffer.len() <= capacity {
+            if pooled && buffer.is_empty() {
+                // The next read borrows a buffer of the usual size.
+                *buffer = BytesMut::new();
+                self.read_buffer_grown = false;
+            } else if buffer.len() <= capacity {
                 set_capacity(buffer, capacity);
                 self.read_buffer_grown = false;
             }
@@ -426,9 +438,68 @@ where
 
     /// Gives back the memory the write buffer grew to, once it has been written out.
     fn release_write_buffer(&mut self) {
-        if self.write_buffer_grown && self.stream.write_buffer().is_empty() {
-            set_capacity(self.stream.write_buffer_mut(), self.write_buffer_capacity);
-            self.write_buffer_grown = false;
+        if !self.stream.write_buffer().is_empty() {
+            return;
+        }
+        let grown = std::mem::take(&mut self.write_buffer_grown);
+        if !self.pools_buffers() {
+            if grown {
+                set_capacity(self.stream.write_buffer_mut(), self.write_buffer_capacity);
+            }
+            return;
+        }
+        let capacity = self.pooled_write_capacity();
+        let buffer = self.stream.write_buffer_mut();
+        if !grown {
+            buffer_pool::give_back(buffer, capacity);
+        }
+        if buffer.capacity() != 0 {
+            // Too large or too small for the pool. Written bytes are never shared, so
+            // drop it and borrow a pooled one for the next frame.
+            *buffer = BytesMut::new();
+        }
+    }
+
+    /// Whether this connection returns drained buffers to the thread's pool.
+    ///
+    /// [`Options::retained_buffer_limit`] asks for grown buffers to stay with the
+    /// connection, so such a connection keeps its own.
+    fn pools_buffers(&self) -> bool {
+        self.read_buffer_retained == 0
+    }
+
+    fn pooled_write_capacity(&self) -> usize {
+        self.write_buffer_capacity
+            .max(self.stream.backpressure_boundary())
+    }
+
+    fn borrow_read_buffer(&mut self) {
+        if self.pools_buffers() {
+            let capacity = self.read_buffer_capacity;
+            let buffer = self.stream.read_buffer_mut();
+            if buffer.capacity() == 0 {
+                *buffer = buffer_pool::borrow(capacity);
+            } else {
+                // Start over at the front, which is still cached, unless a payload is held.
+                let _ = buffer.try_reclaim(capacity);
+            }
+        }
+    }
+
+    fn give_back_read_buffer(&mut self) {
+        if self.pools_buffers() {
+            let capacity = self.read_buffer_capacity;
+            buffer_pool::give_back(self.stream.read_buffer_mut(), capacity);
+        }
+    }
+
+    fn borrow_write_buffer(&mut self) {
+        if self.pools_buffers() {
+            let capacity = self.pooled_write_capacity();
+            let buffer = self.stream.write_buffer_mut();
+            if buffer.capacity() == 0 {
+                *buffer = buffer_pool::borrow(capacity);
+            }
         }
     }
 
@@ -606,6 +677,7 @@ where
             }
         }
 
+        this.borrow_write_buffer();
         this.write_half.start_send(&mut this.stream, item)?;
 
         // Frames up to the backpressure boundary collect in the buffer between

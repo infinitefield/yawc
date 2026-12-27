@@ -205,21 +205,23 @@ impl Decoder {
             return Ok(None);
         }
 
-        src.advance(2);
-
         // Parse payload length
         let payload_len = match length_code {
-            126 => usize::from(src.get_u16()),
-            127 => usize::try_from(src.get_u64()).map_err(|_| WebSocketError::FrameTooLarge)?,
+            126 => usize::from(u16::from_be_bytes([src[2], src[3]])),
+            127 => usize::try_from((&src[2..10]).get_u64())
+                .map_err(|_| WebSocketError::FrameTooLarge)?,
             _ => usize::from(length_code),
         };
 
         // Parse optional mask
         let mask = if masked {
-            Some(src.get_u32().to_be_bytes())
+            let start = header_size - 4;
+            Some([src[start], src[start + 1], src[start + 2], src[start + 3]])
         } else {
             None
         };
+        // Moving the buffer once is cheaper than after each header field.
+        src.advance(header_size);
 
         // RFC 6455, Section 5.1: a server never masks its frames.
         if self.role == Role::Client && mask.is_some() {
