@@ -23,7 +23,7 @@ rust-version = "1.82.0"
 
 [dependencies]
 yawc = { version = "0.6", path = "..", default-features = false, features = ["rustls-aws-lc-rs"] }
-rustyline = "14.0.0"
+rustyline = "19"
 clap = { version = "4.5.20", features = ["derive"] }
 anyhow = "1.0.91"
 tokio = { version = "1.43.1", features = [
@@ -49,7 +49,7 @@ hyper-util = { version = "0.1.10", features = ["http1", "server"] }
 hyper = { version = "1.6.0", features = ["http1", "server", "client"] }
 http-body-util = "0.1.2"
 chrono = "0.4.41"
-base64 = "0.22"
+base64 = "0.23"
 sha1 = "0.10"
 rand = "0.8"
 rustls-pemfile = "2"
@@ -57,10 +57,10 @@ webpki-roots = "1"
 percent-encoding = "2"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.28", default-features = false, features = ["term"] }
+nix = { version = "0.32", default-features = false, features = ["term"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
 tokio = { version = "1.43.1", features = ["process"] }

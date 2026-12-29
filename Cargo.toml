@@ -147,7 +147,7 @@ tokio = { version = "1", default-features = false, features = [
 tokio-util = { version = "0.7", features = ["codec"] }
 
 # Encoding and cryptography
-base64 = "0.22"
+base64 = "0.23"
 sha1 = "0.10"
 
 # Utilities
@@ -186,7 +186,7 @@ simple_logger = "5"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["compat"] }
-criterion = { version = "0.5", features = ["async_tokio"] }
+criterion = { version = "0.8", features = ["async_tokio"] }
 rustls = { version = "0.23", features = ["ring"] }
 futures-rustls = "0.26"
 rustls-native-certs = "0.8"
