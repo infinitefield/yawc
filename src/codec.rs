@@ -189,6 +189,11 @@ impl Decoder {
         }
 
         let opcode = frame::OpCode::try_from(src[0] & 0b00001111)?;
+        // A compressed message sets RSV1 on its first frame only. RFC 7692, Section 6.1:
+        // fail the connection if a control or continuation frame sets it.
+        if rsv1 && (opcode.is_control() || opcode == OpCode::Continuation) {
+            return Err(WebSocketError::ReservedBitsNotZero);
+        }
         let masked = src[1] & 0b10000000 != 0;
         let length_code = src[1] & 0x7F;
 
@@ -208,8 +213,14 @@ impl Decoder {
         // Parse payload length
         let payload_len = match length_code {
             126 => usize::from(u16::from_be_bytes([src[2], src[3]])),
-            127 => usize::try_from((&src[2..10]).get_u64())
-                .map_err(|_| WebSocketError::FrameTooLarge)?,
+            127 => {
+                let len = (&src[2..10]).get_u64();
+                // RFC 6455, Section 5.2: the most significant bit must be 0.
+                if len >> 63 != 0 {
+                    return Err(WebSocketError::FrameTooLarge);
+                }
+                usize::try_from(len).map_err(|_| WebSocketError::FrameTooLarge)?
+            }
             _ => usize::from(length_code),
         };
 
@@ -223,17 +234,24 @@ impl Decoder {
         // Moving the buffer once is cheaper than after each header field.
         src.advance(header_size);
 
-        // RFC 6455, Section 5.1: a server never masks its frames.
+        // RFC 6455, Section 5.1: clients mask every frame and servers mask none.
         if self.role == Role::Client && mask.is_some() {
             return Err(WebSocketError::MaskedFrame);
         }
+        if self.role == Role::Server && mask.is_none() {
+            return Err(WebSocketError::InvalidFragment);
+        }
 
-        // Validate control frame requirements
+        // Validate control frame requirements (RFC 6455, Section 5.5).
         if opcode.is_control() && !fin {
             return Err(WebSocketError::ControlFrameFragmented);
         }
-        if opcode == OpCode::Ping && payload_len > 125 {
-            return Err(WebSocketError::PingFrameTooLarge);
+        if opcode.is_control() && payload_len > 125 {
+            return Err(match opcode {
+                OpCode::Ping => WebSocketError::PingFrameTooLarge,
+                OpCode::Close => WebSocketError::InvalidCloseFrame,
+                _ => WebSocketError::InvalidFragment,
+            });
         }
         if payload_len >= self.max_payload_size {
             return Err(WebSocketError::FrameTooLarge);
@@ -397,6 +415,86 @@ mod tests {
         assert!(matches!(
             decoder.decode(&mut input),
             Err(WebSocketError::MaskedFrame)
+        ));
+    }
+
+    /// RFC 6455, Section 5.5: every control frame payload must be at most 125 bytes.
+    #[test]
+    fn control_frames_over_125_bytes_are_rejected() {
+        use tokio_util::codec::Decoder as _;
+
+        for (opcode, byte) in [(OpCode::Close, 0x88u8), (OpCode::Pong, 0x8Au8)] {
+            for role in [Role::Client, Role::Server] {
+                let mut decoder = Decoder::new(role, 4096);
+                let mut input = BytesMut::new();
+                let len_byte = if role == Role::Server {
+                    0x80 | 126
+                } else {
+                    126
+                };
+                input.extend_from_slice(&[byte, len_byte, 0x00, 126]);
+                if role == Role::Server {
+                    input.extend_from_slice(&[0, 0, 0, 0]);
+                }
+                input.extend_from_slice(&[b'a'; 126]);
+
+                let Err(err) = decoder.decode(&mut input) else {
+                    panic!("oversized control frame must fail ({opcode:?} {role})");
+                };
+                assert!(err.is_protocol_error(), "{opcode:?} {role}: {err:?}");
+                if opcode == OpCode::Close {
+                    assert!(matches!(err, WebSocketError::InvalidCloseFrame));
+                }
+            }
+        }
+    }
+
+    /// RFC 6455 Section 5.2 and RFC 7692 Section 6.1 forbid RSV1 on control and continuation frames.
+    #[test]
+    fn rsv1_on_control_and_continuation_frames_is_rejected() {
+        use tokio_util::codec::Decoder as _;
+
+        // FIN=1, RSV1=1 for Close (0x8), Ping (0x9), Pong (0xA), Continuation (0x0).
+        for first_byte in [0xC8u8, 0xC9, 0xCA, 0xC0, 0x40] {
+            let mut decoder = Decoder::new(Role::Client, 1024);
+            let mut input = BytesMut::from(&[first_byte, 0x00][..]);
+            assert!(
+                matches!(
+                    decoder.decode(&mut input),
+                    Err(WebSocketError::ReservedBitsNotZero)
+                ),
+                "first_byte=0x{first_byte:02x}"
+            );
+        }
+    }
+
+    /// RFC 6455, Section 5.1: a server must reject an unmasked frame on its header
+    /// without waiting to buffer the declared payload.
+    #[test]
+    fn server_rejects_unmasked_frame_on_header_without_buffering_payload() {
+        use tokio_util::codec::Decoder as _;
+
+        let mut decoder = Decoder::new(Role::Server, 4096);
+        // FIN=1, Binary, MASK=0, 16-bit length = 1024, no payload bytes present.
+        let mut input = BytesMut::from(&[0x82u8, 126, 0x04, 0x00][..]);
+        assert!(matches!(
+            decoder.decode(&mut input),
+            Err(WebSocketError::InvalidFragment)
+        ));
+    }
+
+    /// RFC 6455, Section 5.2: the most significant bit of a 64-bit length must be 0.
+    #[test]
+    fn sixty_four_bit_length_with_msb_set_is_rejected() {
+        use tokio_util::codec::Decoder as _;
+
+        let mut decoder = Decoder::new(Role::Client, usize::MAX);
+        let mut input = BytesMut::new();
+        input.extend_from_slice(&[0x82, 127]);
+        input.extend_from_slice(&(1u64 << 63).to_be_bytes());
+        assert!(matches!(
+            decoder.decode(&mut input),
+            Err(WebSocketError::FrameTooLarge)
         ));
     }
 }

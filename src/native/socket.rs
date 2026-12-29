@@ -332,6 +332,17 @@ where
     }
 
     fn on_frame(&mut self, mut frame: Frame) -> Result<Option<Frame>> {
+        if frame.opcode != OpCode::Close {
+            if let Some(first) = &self.incoming {
+                if self
+                    .fragment_timeout
+                    .is_some_and(|timeout| first.started.elapsed() > timeout)
+                {
+                    return Err(WebSocketError::FragmentTimeout);
+                }
+            }
+        }
+
         // Streaming has already decompressed the payload and checked the remaining budget.
         match frame.opcode {
             OpCode::Text | OpCode::Binary => {
@@ -352,12 +363,6 @@ where
                     .incoming
                     .as_ref()
                     .ok_or(WebSocketError::InvalidFragment)?;
-                if self
-                    .fragment_timeout
-                    .is_some_and(|timeout| first.started.elapsed() > timeout)
-                {
-                    return Err(WebSocketError::FragmentTimeout);
-                }
                 self.fragment_buffer.extend_from_slice(&frame.payload);
                 if !frame.fin {
                     return Ok(None);
@@ -1419,5 +1424,71 @@ mod tests {
         let (io, _peer) = tokio::io::duplex(64);
         let options = Options::default().with_max_payload_read(usize::MAX);
         assert!(WebSocket::from_stream(io, Role::Client, options).is_ok());
+    }
+
+    #[tokio::test]
+    async fn oversized_close_frame_is_rejected_without_echoing() {
+        use tokio::io::AsyncWriteExt;
+
+        let (server_io, mut raw_client) = tokio::io::duplex(1024);
+        let mut server =
+            WebSocket::from_stream(server_io, Role::Server, Options::default()).unwrap();
+
+        // Masked Close frame with 126-byte payload (2-byte code + 124 bytes reason).
+        let mut frame = vec![0x88, 0x80 | 126, 0x00, 126, 0, 0, 0, 0];
+        frame.extend_from_slice(&1000u16.to_be_bytes());
+        frame.extend_from_slice(&[b'a'; 124]);
+        raw_client.write_all(&frame).await.unwrap();
+
+        assert!(matches!(
+            server.next_frame().await,
+            Err(WebSocketError::InvalidCloseFrame)
+        ));
+    }
+
+    #[tokio::test]
+    async fn rsv1_on_continuation_frame_is_rejected_in_uncompressed_message() {
+        use tokio::io::AsyncWriteExt;
+
+        let (server_io, mut raw_client) = tokio::io::duplex(1024);
+        let mut server = WebSocket::from_stream_with_extensions(
+            server_io,
+            Role::Server,
+            Some("permessage-deflate"),
+            Options::default().with_balanced_compression(),
+        )
+        .unwrap();
+
+        // First fragment: Text, FIN=0, RSV1=0, masked, "hi".
+        raw_client
+            .write_all(&[0x01, 0x82, 0, 0, 0, 0, b'h', b'i'])
+            .await
+            .unwrap();
+        // Continuation: FIN=1, RSV1=1 (forbidden by RFC 7692 Section 6.1), masked, empty.
+        raw_client
+            .write_all(&[0xC0, 0x80, 0, 0, 0, 0])
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            server.next_frame().await,
+            Err(WebSocketError::ReservedBitsNotZero)
+        ));
+    }
+
+    #[test]
+    fn fragment_timeout_applies_when_control_frame_arrives() {
+        let (server_io, _raw_client) = tokio::io::duplex(64);
+        let options = Options::default().with_fragment_timeout(Duration::from_secs(1));
+        let mut server = WebSocket::from_stream(server_io, Role::Server, options).unwrap();
+
+        let first = Frame::text("hi").with_fin(false);
+        assert!(server.on_frame(first).unwrap().is_none());
+        server.incoming.as_mut().unwrap().started = Instant::now() - Duration::from_secs(2);
+
+        assert!(matches!(
+            server.on_frame(Frame::ping("")),
+            Err(WebSocketError::FragmentTimeout)
+        ));
     }
 }
