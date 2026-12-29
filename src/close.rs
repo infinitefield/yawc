@@ -63,6 +63,9 @@ pub enum CloseCode {
     /// Server overload caused it to close the connection; clients should try different IPs or reconnect after a user action.
     /// This suggests a temporary unavailability rather than a permanent issue.
     Again,
+    /// The server, acting as a gateway or proxy, received an invalid response from the upstream server.
+    /// This is similar to the HTTP 502 status code.
+    BadGateway,
     #[doc(hidden)]
     /// Indicates a TLS handshake failure. This is primarily used inside the library and not exposed to users.
     Tls,
@@ -103,7 +106,7 @@ impl From<u16> for CloseCode {
             1011 => Error,
             1012 => Restart,
             1013 => Again,
-            1014 => Iana(code), // Bad Gateway
+            1014 => BadGateway,
             1015 => Tls,
             1016..=2999 => Reserved(code),
             3000..=3999 => Iana(code),
@@ -129,6 +132,7 @@ impl From<CloseCode> for u16 {
             Error => 1011,
             Restart => 1012,
             Again => 1013,
+            BadGateway => 1014,
             Tls => 1015,
             Reserved(code) | Iana(code) | Library(code) | Bad(code) => code,
         }

@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `WebSocketError` gains `MaskedFrame`. Exhaustive matches need an arm for it.
 - `Options` gains `retained_buffer_limit`. Struct literals that list every
   field need it or `..Default::default()`.
+- `CloseCode` gains `BadGateway` for code 1014. Exhaustive matches need an arm
+  for it.
 
 ### Added
 
