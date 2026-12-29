@@ -158,6 +158,12 @@ const DEFAULT_BUFFER_CAPACITY: usize = 8 * 1024;
 /// The most a large backpressure boundary adds to a borrowed write buffer.
 const MAX_BORROWED_FOR_BOUNDARY: usize = 64 * 1024;
 
+/// The most Pongs kept while the transport cannot take them.
+///
+/// RFC 6455, Section 5.5.3, lets an endpoint skip Pings it has not answered yet, as
+/// long as it answers the most recent one.
+const MAX_PENDING_PONGS: usize = 16;
+
 /// Low-level streaming WebSocket connection with manual fragment control.
 ///
 /// `Streaming` provides direct access to WebSocket frames without automatic
@@ -524,8 +530,7 @@ where
         // Handle protocol control frames first
         match frame.opcode {
             OpCode::Ping => {
-                self.obligated_sends
-                    .push_back(Frame::pong(frame.payload.clone()));
+                self.queue_pong(&frame.payload);
                 return Ok(frame);
             }
             OpCode::Close => {
@@ -556,6 +561,18 @@ where
         }
 
         Ok(frame)
+    }
+
+    /// Queues the answer to a Ping. When the queue is full, the oldest Pong is dropped.
+    fn queue_pong(&mut self, payload: &[u8]) {
+        // Nothing is read after a Close is queued, so only Pongs can be waiting here.
+        if self.obligated_sends.len() >= MAX_PENDING_PONGS {
+            self.obligated_sends.pop_front();
+        }
+        // Copy the payload, which is at most 125 bytes, so that a waiting Pong does not
+        // keep the read buffer it arrived in.
+        self.obligated_sends
+            .push_back(Frame::pong(Bytes::copy_from_slice(payload)));
     }
 
     fn on_close(&mut self, frame: &Frame) -> Result<()> {
@@ -951,6 +968,85 @@ mod tests {
         // The binary frame (10-byte header), then the reply to the client's Close.
         assert_eq!(sent.len(), 10 + 64 * 1024 + 4);
         assert_eq!(&sent[10 + 64 * 1024..], b"\x88\x02\x03\xe8");
+    }
+
+    /// Masked Pings with a zero key, whose payloads are `numbers` in two bytes each.
+    fn pings(numbers: std::ops::Range<u16>) -> BytesMut {
+        let mut wire = BytesMut::new();
+        for number in numbers {
+            wire.extend_from_slice(b"\x89\x82\x00\x00\x00\x00");
+            wire.extend_from_slice(&number.to_be_bytes());
+        }
+        wire
+    }
+
+    /// The unmasked Pongs that answer [`pings`].
+    fn pongs(numbers: std::ops::Range<u16>) -> Vec<u8> {
+        numbers
+            .flat_map(|number| {
+                let [high, low] = number.to_be_bytes();
+                [0x8a, 0x02, high, low]
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn every_ping_within_the_limit_is_answered_in_order() {
+        let limit = MAX_PENDING_PONGS as u16;
+        let (mut stream, mut peer) = streaming(
+            Role::Server,
+            &Options::default(),
+            pings(0..limit).freeze(),
+            1024,
+        );
+        for _ in 0..limit {
+            assert_eq!(stream.next_frame().await.unwrap().opcode(), OpCode::Ping);
+        }
+        assert!(stream.next_frame().now_or_never().is_none());
+        drop(stream);
+
+        let mut sent = Vec::new();
+        peer.read_to_end(&mut sent).await.unwrap();
+        assert_eq!(sent, pongs(0..limit));
+    }
+
+    #[tokio::test]
+    async fn pending_pongs_are_bounded_and_keep_data_and_close() {
+        const PINGS: u16 = 1000;
+        const DATA_LEN: usize = 64 * 1024;
+        let mut wire = pings(0..PINGS);
+        // The client's Close: code 1000, masked with a zero key.
+        wire.extend_from_slice(b"\x88\x82\x00\x00\x00\x00\x03\xe8");
+        let (mut stream, mut peer) =
+            streaming(Role::Server, &Options::default(), wire.freeze(), 64);
+
+        // Past the backpressure boundary, so no Pong can move to the write buffer.
+        stream.feed(Frame::binary(vec![0; DATA_LEN])).await.unwrap();
+        for number in 0..PINGS {
+            let ping = stream.next_frame().await.unwrap();
+            assert_eq!(ping.payload().as_ref(), number.to_be_bytes());
+            assert!(stream.obligated_sends.len() <= MAX_PENDING_PONGS);
+        }
+        assert_eq!(stream.next_frame().await.unwrap().opcode(), OpCode::Close);
+        assert!(stream.closing());
+
+        let mut sent = Vec::new();
+        let ((), read) = tokio::join!(
+            async move {
+                assert!(matches!(
+                    stream.next_frame().await,
+                    Err(WebSocketError::ConnectionClosed)
+                ));
+            },
+            peer.read_to_end(&mut sent)
+        );
+        read.unwrap();
+
+        // The binary frame (10-byte header), the latest Pongs, then the Close reply.
+        let mut control = pongs(PINGS - MAX_PENDING_PONGS as u16..PINGS);
+        control.extend_from_slice(b"\x88\x02\x03\xe8");
+        assert_eq!(sent.len(), 10 + DATA_LEN + control.len());
+        assert_eq!(&sent[10 + DATA_LEN..], control);
     }
 
     #[test]
