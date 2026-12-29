@@ -679,6 +679,15 @@ where
     fn start_send(self: Pin<&mut Self>, mut item: Frame) -> Result<()> {
         let this = self.get_mut();
 
+        // RFC 6455, Section 5.5.1: no data frame and no second Close follows a Close frame.
+        if this.write_half.close_sent() {
+            match item.opcode {
+                OpCode::Close => return Ok(()),
+                OpCode::Ping | OpCode::Pong => {}
+                _ => return Err(WebSocketError::ConnectionClosed),
+            }
+        }
+
         // A whole message in one frame may skip compression. A fragmented message
         // cannot, since RSV1 on its first frame covers every fragment.
         let small_message = item.opcode != OpCode::Continuation

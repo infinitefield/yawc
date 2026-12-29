@@ -96,6 +96,48 @@ async fn honors_negotiated_permessage_deflate() {
     assert_eq!(frame.payload().as_ref(), payload.as_bytes());
 }
 
+/// RFC 6455, Section 5.5.1: an endpoint sends no data frames after a Close frame. The
+/// automatic reply to the peer's Close counts too.
+#[tokio::test]
+async fn no_data_or_second_close_follows_a_close_frame() {
+    for (options, answers_peer) in [
+        (Options::default(), false),
+        (Options::default(), true),
+        (Options::default().with_max_fragment_size(2), false),
+        (Options::default().with_max_fragment_size(2), true),
+    ] {
+        let (io, mut peer) = duplex(1024);
+        let mut server = WebSocket::from_stream(io, Role::Server, options).unwrap();
+        if answers_peer {
+            peer.write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8])
+                .await
+                .unwrap();
+            let close = server.next_frame().await.unwrap();
+            assert_eq!(close.opcode(), OpCode::Close);
+        } else {
+            server
+                .send(Frame::close(CloseCode::Normal, ""))
+                .await
+                .unwrap();
+        }
+
+        assert!(matches!(
+            server.send(Frame::text("late")).await,
+            Err(WebSocketError::ConnectionClosed)
+        ));
+        // No fragment of the message is left to fail the next call.
+        server.flush().await.unwrap();
+        // Answering the peer's Close by hand stays harmless.
+        let _ = server.send(Frame::close(CloseCode::Normal, "")).await;
+        server.close().await.unwrap();
+        drop(server);
+
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(wire, [0x88, 0x02, 0x03, 0xe8]);
+    }
+}
+
 #[tokio::test]
 async fn compression_stays_off_when_not_negotiated() {
     // Compression is enabled locally but the handshake agreed on nothing, so frames must
