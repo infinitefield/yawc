@@ -35,9 +35,9 @@ fn payload(client: usize, message: usize) -> Vec<u8> {
         .collect()
 }
 
-fn tls() -> (TlsAcceptor, TlsConnector) {
+fn tls(name: &str) -> (TlsAcceptor, TlsConnector) {
     let provider = Arc::new(ring::default_provider());
-    let identity = rcgen::generate_simple_self_signed(["example.com".to_owned()]).unwrap();
+    let identity = rcgen::generate_simple_self_signed([name.to_owned()]).unwrap();
     let cert = identity.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
 
@@ -128,7 +128,7 @@ async fn client(id: usize, address: SocketAddr, connector: TlsConnector, options
 }
 
 async fn echo(options: Options) {
-    let (acceptor, connector) = tls();
+    let (acceptor, connector) = tls("example.com");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(serve(listener, acceptor, options.clone()));
@@ -158,4 +158,25 @@ async fn echoes_plain_messages_with_large_buffers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn echoes_compressed_messages() {
     echo(Options::default().with_compression_level(CompressionLevel::fast())).await;
+}
+
+#[tokio::test]
+async fn connects_to_ip_address_urls() {
+    // An IPv6 address is in brackets in the URL.
+    for (name, host) in [("127.0.0.1", "127.0.0.1"), ("::1", "[::1]")] {
+        let (acceptor, connector) = tls(name);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, acceptor, Options::default()));
+
+        // Dial the IPv4 listener for both, since not every machine has IPv6.
+        let mut socket = WebSocket::connect(format!("wss://{host}/").parse().unwrap())
+            .with_tcp_address(address)
+            .with_connector(connector)
+            .await
+            .unwrap_or_else(|err| panic!("{host}: {err}"));
+        socket.send(Frame::binary("hello")).await.unwrap();
+        assert_eq!(socket.next_frame().await.unwrap().payload(), "hello");
+        server.abort();
+    }
 }
