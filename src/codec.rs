@@ -234,12 +234,9 @@ impl Decoder {
         // Moving the buffer once is cheaper than after each header field.
         src.advance(header_size);
 
-        // RFC 6455, Section 5.1: clients mask every frame and servers mask none.
+        // RFC 6455, Section 5.1: a server never masks its frames.
         if self.role == Role::Client && mask.is_some() {
             return Err(WebSocketError::MaskedFrame);
-        }
-        if self.role == Role::Server && mask.is_none() {
-            return Err(WebSocketError::InvalidFragment);
         }
 
         // Validate control frame requirements (RFC 6455, Section 5.5).
@@ -255,6 +252,11 @@ impl Decoder {
         }
         if payload_len >= self.max_payload_size {
             return Err(WebSocketError::FrameTooLarge);
+        }
+        // RFC 6455, Section 5.1: a client masks every frame. Fail before waiting for the
+        // payload.
+        if self.role == Role::Server && mask.is_none() {
+            return Err(WebSocketError::InvalidFragment);
         }
 
         Ok(Some(ReadState {

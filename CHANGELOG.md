@@ -81,6 +81,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other options beside `Upgrade`, such as `keep-alive, Upgrade`, or is split
   across header lines, as RFC 6455 allows. It used to fail with
   `InvalidConnectionHeader`.
+- At most 16 Pongs wait to be sent when the peer does not read them, and the
+  oldest is dropped first, as RFC 6455, Section 5.5.3 allows. The queue used to
+  grow with every Ping.
+- A compressed message whose payload contains the deflate flush marker
+  (`00 00 ff ff`) is no longer cut short, with the rest sent in the next message.
+- Close and Pong frames over 125 bytes, RSV1 on control and continuation frames,
+  and 64-bit lengths with the most significant bit set are rejected. A server
+  rejects an unmasked frame before it reads the payload.
+- The fragment timeout also applies when a control frame arrives between
+  fragments.
 - An endpoint that has sent a Close frame no longer sends a second one when the
   peer's Close arrives. RFC 6455, Section 5.5.1 has only an endpoint that did
   not send a Close frame answer one.
