@@ -8,7 +8,7 @@ mod common;
 
 use futures::{FutureExt, SinkExt, StreamExt};
 use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
-use yawc::{Frame, OpCode, Options, Role, WebSocket};
+use yawc::{Frame, Options, Role, WebSocket};
 
 const KIB: isize = 1024;
 const CONNECTIONS: usize = 8;
@@ -66,26 +66,6 @@ async fn small_write_capacity() {
     assert!(used < 8 * KIB, "each connection holds {used}");
 }
 
-/// The automatic reply to a large Close grows the write buffer.
-async fn large_close() {
-    let mut open = Vec::new();
-    for _ in 0..CONNECTIONS {
-        let (io, mut peer) = duplex(4 << 20);
-        let mut server = server(io, options());
-        let mut payload = vec![b'a'; (1 << 20) - 1];
-        payload[..2].copy_from_slice(&1000u16.to_be_bytes());
-        peer.write_all(&frame(0x8, &payload)).await.expect("close");
-        let close = server.next().await.expect("close");
-        assert_eq!(close.opcode(), OpCode::Close);
-        drop(close);
-        assert!(server.next().await.is_none());
-        open.push((server, peer));
-    }
-    for (server, _) in &mut open {
-        server.flush().await.expect("flush");
-    }
-}
-
 /// The next frame's header drains a buffer that a large frame made grow.
 async fn header_after_large_frame() {
     for _ in 0..CONNECTIONS {
@@ -125,7 +105,6 @@ async fn unusual_sizes_do_not_hold_memory() {
 
     let before = common::live_bytes();
     for (name, scenario) in [
-        ("large_close", large_close().boxed_local()),
         ("header", header_after_large_frame().boxed_local()),
         ("large_capacity", large_capacity().boxed_local()),
     ] {

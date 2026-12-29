@@ -68,6 +68,43 @@ async fn role_client_masks_and_role_server_does_not() {
     assert_eq!(header[1] & 0x80, 0x00, "server frames must not be masked");
 }
 
+/// RFC 6455, Section 5.5: control frames carry at most 125 bytes.
+#[tokio::test]
+async fn oversized_control_frames_are_rejected() {
+    for (opcode, error) in [
+        (0x8, WebSocketError::InvalidCloseFrame),
+        (0x9, WebSocketError::PingFrameTooLarge),
+        (0xA, WebSocketError::PongFrameTooLarge),
+    ] {
+        for len in [125u8, 126] {
+            let (io, mut peer) = duplex(1024);
+            let mut server = WebSocket::from_stream(io, Role::Server, Options::default()).unwrap();
+            // A length above 125 takes the 16-bit form. The mask is zero.
+            let mut frame = vec![0x80 | opcode];
+            if len > 125 {
+                frame.extend([0x80 | 126, 0]);
+                frame.push(len);
+            } else {
+                frame.push(0x80 | len);
+            }
+            frame.extend([0; 4]);
+            // A close code and a reason, or any 125 bytes for the others.
+            frame.extend(1000u16.to_be_bytes());
+            frame.resize(frame.len() + usize::from(len) - 2, b'a');
+            peer.write_all(&frame).await.unwrap();
+
+            match server.next_frame().await {
+                Ok(frame) => assert_eq!((len, frame.payload().len()), (125, 125), "{opcode:#x}"),
+                Err(err) => {
+                    assert_eq!(len, 126, "{opcode:#x}: {err}");
+                    assert_eq!(discriminant(&err), discriminant(&error), "{err}");
+                    assert!(err.is_protocol_error());
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn honors_negotiated_permessage_deflate() {
     let (client_io, server_io) = duplex(1024 * 1024);

@@ -241,6 +241,11 @@ pub enum WebSocketError {
     #[cfg(not(target_arch = "wasm32"))]
     PingFrameTooLarge,
 
+    /// Error when a pong frame exceeds the maximum allowed size.
+    #[error("Pong frame too large")]
+    #[cfg(not(target_arch = "wasm32"))]
+    PongFrameTooLarge,
+
     /// Frame payload exceeds configured maximum.
     #[error("Frame too large")]
     #[cfg(not(target_arch = "wasm32"))]
@@ -338,6 +343,7 @@ impl WebSocketError {
                 | Self::ReservedBitsNotZero
                 | Self::ControlFrameFragmented
                 | Self::PingFrameTooLarge
+                | Self::PongFrameTooLarge
                 | Self::InvalidOpCode(_)
                 | Self::CompressionNotSupported
         )

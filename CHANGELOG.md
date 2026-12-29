@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sending a frame with FIN unset through `WebSocket` while automatic
   fragmentation is on returns `WebSocketError::InvalidFragment` instead of
   panicking.
-- `WebSocketError` gains `MaskedFrame`. Exhaustive matches need an arm for it.
+- `WebSocketError` gains `MaskedFrame` and `PongFrameTooLarge`. Exhaustive
+  matches need an arm for them.
 - `Options` gains `retained_buffer_limit`. Struct literals that list every
   field need it or `..Default::default()`.
 
@@ -51,6 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and peers reject.
 - `with_max_fragment_size(0)` turns automatic fragmentation off. It used to
   loop forever on the first message.
+- A Close or Pong frame with more than 125 bytes of payload fails the
+  connection, as RFC 6455 requires. Only Ping frames used to be checked, and an
+  oversized Close was answered with an equally oversized one.
 - A client fails the connection with `WebSocketError::MaskedFrame` and queues
   Close code 1002 when the server sends a masked frame, as RFC 6455 requires. It used
   to accept the frame and hand back the payload still masked.

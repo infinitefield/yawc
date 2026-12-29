@@ -232,8 +232,13 @@ impl Decoder {
         if opcode.is_control() && !fin {
             return Err(WebSocketError::ControlFrameFragmented);
         }
-        if opcode == OpCode::Ping && payload_len > 125 {
-            return Err(WebSocketError::PingFrameTooLarge);
+        // RFC 6455, Section 5.5: control frames carry at most 125 bytes.
+        if opcode.is_control() && payload_len > 125 {
+            return Err(match opcode {
+                OpCode::Ping => WebSocketError::PingFrameTooLarge,
+                OpCode::Close => WebSocketError::InvalidCloseFrame,
+                _ => WebSocketError::PongFrameTooLarge,
+            });
         }
         if payload_len >= self.max_payload_size {
             return Err(WebSocketError::FrameTooLarge);
