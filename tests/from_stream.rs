@@ -43,6 +43,39 @@ async fn round_trips_in_both_directions() {
     assert_eq!(frame.payload().as_ref(), &[9, 8, 7]);
 }
 
+/// RFC 7692, Section 6.1: an endpoint fails the connection when RSV1 is set on a control
+/// frame or on a frame that continues a message.
+#[tokio::test]
+async fn rsv1_outside_the_first_frame_of_a_message_is_rejected() {
+    // Two frames of one byte each, masked with zeros. The first is always valid.
+    for first_byte in [0xC0, 0xC8, 0xC9, 0xCA] {
+        for extensions in [None, Some("permessage-deflate")] {
+            let (io, mut peer) = duplex(1024);
+            let mut server = WebSocket::from_stream_with_extensions(
+                io,
+                Role::Server,
+                extensions,
+                Options::default().with_balanced_compression(),
+            )
+            .unwrap()
+            .into_streaming();
+            peer.write_all(&[0x01, 0x81, 0, 0, 0, 0, b'a'])
+                .await
+                .unwrap();
+            peer.write_all(&[first_byte, 0x80, 0, 0, 0, 0])
+                .await
+                .unwrap();
+
+            assert_eq!(server.next_frame().await.unwrap().payload(), "a");
+            let second = server.next_frame().await.map(|frame| frame.opcode());
+            assert!(
+                matches!(second, Err(WebSocketError::ReservedBitsNotZero)),
+                "{first_byte:#x} {extensions:?}: {second:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn role_client_masks_and_role_server_does_not() {
     // Read the raw bytes off the wire rather than through a peer WebSocket, so the mask

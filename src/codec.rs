@@ -228,6 +228,11 @@ impl Decoder {
             return Err(WebSocketError::MaskedFrame);
         }
 
+        // RFC 7692, Section 6.1: RSV1 is only set on the first frame of a message.
+        if rsv1 && !matches!(opcode, OpCode::Text | OpCode::Binary) {
+            return Err(WebSocketError::ReservedBitsNotZero);
+        }
+
         // Validate control frame requirements
         if opcode.is_control() && !fin {
             return Err(WebSocketError::ControlFrameFragmented);

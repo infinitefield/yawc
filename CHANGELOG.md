@@ -46,6 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With `with_max_fragment_size`, closing a `WebSocket` sends queued fragments
   before initiating Close. If Close is already underway or a fragment cannot
   be written, unsent fragments are discarded and the close continues.
+- A frame with RSV1 set fails the connection unless it starts a message, as
+  RFC 7692 requires. Control frames with RSV1 used to be accepted, and an
+  uncompressed message could be continued by a compressed fragment.
 - With `with_max_fragment_size`, Ping, Pong and Close frames go out whole. A
   control frame larger than the limit used to be split, which RFC 6455 forbids
   and peers reject.
