@@ -89,9 +89,9 @@ Optional Cargo features:
 | `simd` | SIMD UTF-8 validation |
 | `zlib` | Compression window-bit controls |
 | `tls` | TLS client support with a caller-supplied connector |
-| `rustls-ring`, `rustls-aws-lc-rs` | Enable TLS, bundled roots, and a fallback crypto provider |
+| `rustls-aws-lc-rs`, `rustls-ring` | Enable TLS, bundled roots, and a fallback crypto provider |
 
-`tls` and `rustls-ring` are enabled by default. Server-only users can disable defaults
+`tls` and `rustls-aws-lc-rs` are enabled by default. Server-only users can disable defaults
 to omit the TLS dependencies. If you disable defaults and use `with_connector`, enable `tls`.
 Native `WebSocket::connect` calls to `wss://` URLs fail before dialing when TLS is
 disabled or no connector or fallback provider is configured. Browser WebSockets and

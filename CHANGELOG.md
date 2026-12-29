@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-12-29
+## [0.6.0] - 2026-12-30
 
 ### Breaking
 
@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `WebSocketError` gains `MaskedFrame`. Exhaustive matches need an arm for it.
 - `Options` gains `retained_buffer_limit`. Struct literals that list every
   field need it or `..Default::default()`.
+- `rustls-aws-lc-rs` replaces `rustls-ring` as the default crypto provider, and is
+  used when both are enabled. It adds post-quantum key exchange, which `ring`
+  lacks. To keep `ring`, disable the default features and enable `rustls-ring`.
+  An application that lets rustls pick its provider, and enables only `ring`
+  itself, must now install one with `CryptoProvider::install_default`.
 - `CloseCode` gains `BadGateway` for code 1014. Exhaustive matches need an arm
   for it.
 

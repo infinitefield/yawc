@@ -29,7 +29,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 # Optional feature configurations
 [features]
-default = ["tls", "rustls-ring"]
+default = ["tls", "rustls-aws-lc-rs"]
 zlib = ["flate2/any_zlib", "flate2/zlib-rs"]
 simd = ["simdutf8"]
 serde = []
@@ -187,11 +187,11 @@ tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 criterion = { version = "0.8", features = ["async_tokio"] }
-rustls = { version = "0.23", features = ["ring"] }
+rustls = { version = "0.23", features = ["aws_lc_rs"] }
 futures-rustls = "0.26"
 rustls-native-certs = "0.8"
 rustls-pki-types = "1.0"
-rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "ring"] }
+rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "aws_lc_rs"] }
 
 [[bench]]
 name = "performance"

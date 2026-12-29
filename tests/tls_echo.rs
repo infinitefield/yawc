@@ -8,7 +8,7 @@ use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use futures::{future::try_join_all, SinkExt, StreamExt};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn, Request};
 use hyper_util::rt::TokioIo;
-use rustls::{crypto::ring, ClientConfig, RootCertStore, ServerConfig};
+use rustls::{crypto::aws_lc_rs, ClientConfig, RootCertStore, ServerConfig};
 use rustls_pki_types::PrivatePkcs8KeyDer;
 use tokio::net::TcpListener;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -36,7 +36,7 @@ fn payload(client: usize, message: usize) -> Vec<u8> {
 }
 
 fn tls(name: &str) -> (TlsAcceptor, TlsConnector) {
-    let provider = Arc::new(ring::default_provider());
+    let provider = Arc::new(aws_lc_rs::default_provider());
     let identity = rcgen::generate_simple_self_signed([name.to_owned()]).unwrap();
     let cert = identity.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());

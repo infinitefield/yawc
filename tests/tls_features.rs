@@ -101,12 +101,13 @@ mod with_tls {
 
     #[tokio::test]
     async fn uses_the_custom_connector() {
-        let mut config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(RootCertStore::empty())
-                .with_no_client_auth();
+        let mut config = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth();
         config.alpn_protocols = vec![b"custom-protocol".to_vec()];
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -17,7 +17,9 @@ async fn connect(
         root_store.add(cert)?;
     }
 
-    let config = rustls::ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(root_store)
         .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(config));
@@ -37,10 +39,6 @@ async fn connect(
 }
 
 fn main() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls crypto provider");
-
     // Initialize logging
     simple_logger::init_with_level(log::Level::Debug).expect("log");
 

@@ -397,7 +397,7 @@ impl WebSocket<MaybeTlsStream<TcpStream>> {
     /// Establishes a WebSocket connection to the specified `url`.
     ///
     /// This asynchronous function supports both `ws://` (non-secure) and `wss://` (secure) schemes.
-    /// `wss://` requires `tls`, enabled by default alongside `rustls-ring`. Without a
+    /// `wss://` requires `tls`, enabled by default alongside `rustls-aws-lc-rs`. Without a
     /// `rustls-*` provider feature, supply a connector with `with_connector`.
     ///
     /// # Parameters
@@ -561,12 +561,15 @@ fn tls_connector_with_alpn(alpn_protocols: &[&[u8]]) -> io::Result<TlsConnector>
     let maybe_provider = rustls::crypto::CryptoProvider::get_default().cloned();
 
     let provider = maybe_provider.unwrap_or_else(|| {
-        // Use ring as default if both are enabled, user can override with custom connector
-        #[cfg(feature = "rustls-ring")]
-        return Arc::new(rustls::crypto::ring::default_provider());
-
-        #[cfg(not(feature = "rustls-ring"))]
+        // aws-lc-rs has post-quantum key exchange, so it wins when both are enabled.
+        #[cfg(feature = "rustls-aws-lc-rs")]
         return Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+
+        // rustls deprecated ring for its lack of post-quantum algorithms. It stays
+        // available to those who choose it.
+        #[cfg(not(feature = "rustls-aws-lc-rs"))]
+        #[allow(deprecated)]
+        return Arc::new(rustls::crypto::ring::default_provider());
     });
 
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
