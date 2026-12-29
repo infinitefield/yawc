@@ -114,7 +114,7 @@ By default each connection keeps its own read and write buffer. With the `buffer
 yawc = { version = "0.5", features = ["buffer-pool"] }
 ```
 
-Enable it for servers with hundreds of connections or more, above all with large read buffers. It saves memory, and it saves CPU because the shared buffers stay in the processor's cache. With a few connections it brings no speedup, and it adds a little work per message.
+Enable it for servers with hundreds of connections or more, above all with large read buffers. It saves memory. With pipelined messages it also saves CPU, because the shared buffers stay in the processor's cache. With a few connections it brings little or no speedup. See the [benchmarks](#many-connections).
 
 - Each thread keeps at most 8 free buffers until it exits: usually 64 KiB in total with default options, and about 2 MiB at most.
 - Received payloads never change while you hold them. A buffer that a payload still needs is not reused.
@@ -148,6 +148,32 @@ yawc used a 128 KiB read buffer, a 64 KiB write backpressure threshold, and batc
 | 1 KiB, 16 connections, window 1 | 269,074 | 205,838 | 282,914 | 323,312 | 210,303 |
 | 1 KiB, 16 connections, window 16 | 1,838,982 | 1,466,336 | 566,137 | 2,292,540 | 213,781 |
 | 1 KiB in two fragments, 16 connections, window 16 | 1,527,572 | 1,182,136 | 506,162 | 2,200,804 | 170,840 |
+
+### Many connections
+
+These runs compare yawc with and without its [`buffer-pool`](#buffer-pool) feature. They were measured on 2026-12-29 on a shared machine with the settings above, except for nine repetitions of 1 second each. Values are medians. Beast was not included, and the results are not comparable with the tables above.
+
+Messages per second, higher is better:
+
+| 1 KiB binary echo | yawc tuned | yawc tuned, `buffer-pool` | tokio-tungstenite | fastwebsockets | uWebSockets |
+|---|---:|---:|---:|---:|---:|
+| 16 connections, window 1 | 235,500 | 246,985 | 187,624 | 251,852 | 308,094 |
+| 1,000 connections, window 1 | 246,090 | 235,616 | 119,242 | 271,558 | 312,812 |
+| 16 connections, window 16 | 1,597,445 | 1,774,883 | 1,385,668 | 502,919 | 1,966,252 |
+| 1,000 connections, window 16 | 1,225,461 | 1,839,658 | 933,695 | 410,504 | 1,997,549 |
+| 5,000 connections, window 16 | 744,210 | 1,360,270 | 796,095 | 466,977 | 1,476,615 |
+
+Peak server memory in MiB, handshakes included, lower is better:
+
+| 1 KiB binary echo | yawc tuned | yawc tuned, `buffer-pool` | tokio-tungstenite | fastwebsockets | uWebSockets |
+|---|---:|---:|---:|---:|---:|
+| 16 connections, window 1 | 6 | 4 | 6 | 4 | 4 |
+| 1,000 connections, window 1 | 143 | 12 | 135 | 14 | 4 |
+| 16 connections, window 16 | 6 | 4 | 6 | 4 | 4 |
+| 1,000 connections, window 16 | 173 | 15 | 150 | 26 | 4 |
+| 5,000 connections, window 16 | 849 | 59 | 737 | 114 | 5 |
+
+With pipelined messages the pool raises yawc's throughput by 50% at 1,000 connections and 83% at 5,000. With one message at a time throughput stays about the same, and memory still drops. Repeated samples of one case differed by up to a factor of three, so treat small differences as noise.
 
 ### Telemetry aggregation
 
