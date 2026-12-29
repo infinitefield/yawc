@@ -621,7 +621,14 @@ where
             err if err.is_protocol_error() => CloseCode::Protocol,
             _ => CloseCode::Error,
         };
-        self.emit_close(Frame::close(code, err.to_string()));
+        // RFC 6455, Section 5.5: the payload, code included, is at most 125 bytes.
+        let mut reason = err.to_string();
+        let mut len = reason.len().min(123);
+        while !reason.is_char_boundary(len) {
+            len -= 1;
+        }
+        reason.truncate(len);
+        self.emit_close(Frame::close(code, reason));
     }
 
     pub(super) fn closing(&self) -> bool {
@@ -802,6 +809,16 @@ mod tests {
         fn wake_by_ref(self: &Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[tokio::test]
+    async fn close_reason_of_a_long_error_fits_a_control_frame() {
+        let (mut stream, _peer) = streaming(Role::Client, &Options::default(), Bytes::new(), 1024);
+        stream.fail(&std::io::Error::other("ü".repeat(200)).into());
+        let close = stream.obligated_sends.back().unwrap();
+        assert!(close.payload().len() <= 125);
+        assert_eq!(close.close_code(), Some(CloseCode::Error));
+        assert!(close.close_reason().unwrap().is_some());
     }
 
     #[tokio::test]

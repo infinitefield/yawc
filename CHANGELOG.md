@@ -104,6 +104,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rejects an unmasked frame before it reads the payload.
 - The fragment timeout also applies when a control frame arrives between
   fragments.
+- The Close frame sent after an error cuts the error text to the 123 bytes that
+  fit. A long I/O error used to produce an oversized Close frame.
 - An endpoint that has sent a Close frame no longer sends a second one when the
   peer's Close arrives. RFC 6455, Section 5.5.1 has only an endpoint that did
   not send a Close frame answer one.
