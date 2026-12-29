@@ -473,7 +473,11 @@ where
         while !self.outgoing.is_empty() {
             ready!(self.streaming.poll_ready_unpin(cx))?;
             if let Some(fragment) = self.outgoing.pop_front() {
-                self.streaming.start_send_unpin(fragment)?;
+                if let Err(err) = self.streaming.start_send_unpin(fragment) {
+                    // The rest of the message is of no use without this fragment.
+                    self.outgoing.clear();
+                    return Poll::Ready(Err(err));
+                }
             }
         }
         Poll::Ready(Ok(()))

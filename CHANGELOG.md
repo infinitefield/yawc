@@ -81,6 +81,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parameter does not allow, or a server window smaller than its compressor can
   use (8 bits with `zlib`, anything below 15 without it). Without `zlib` it used
   to accept a smaller window and compress with the full 32 KiB one anyway.
+- Sending a message after a Close frame, including the automatic reply to the
+  peer's Close, returns `WebSocketError::ConnectionClosed`. The message used to
+  go out, which RFC 6455 forbids. A second Close frame is no longer sent.
 - A server no longer sends `client_max_window_bits` to a client that did not
   offer it, which RFC 7692 forbids, so `with_client_max_window_bits` no longer
   limits such a client. An 8-bit window is written as `=8` instead of without
