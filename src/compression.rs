@@ -460,40 +460,52 @@ impl Deflate {
     }
 
     /// Flushes the compressor, syncing any pending data and returning the accumulated output buffer.
+    ///
+    /// A payload can contain the flush marker, so the end of the output does not tell
+    /// whether the flush is done. The compressor has more to write only when it filled
+    /// the space it was given.
     fn flush(&mut self) -> io::Result<Bytes> {
-        let output = &mut self.output;
-        let compressor = &mut self.compress;
-
         loop {
-            let dst = chunk(output);
-            let before_out = compressor.total_out();
+            // A sync flush may only write out what the compressor still holds, without
+            // reaching the marker, so empty it first. This also lets zlib write a
+            // marker for an empty message, which it skips right after another sync flush.
+            while self.fills_output(FlushCompress::None)? {}
 
-            let status = compressor
-                .compress(&[], dst, FlushCompress::Sync)
-                .map_err(|err| invalid_input(format!("Compression error: {err}")))?;
-
-            let written = (compressor.total_out() - before_out) as usize;
-            unsafe { output.advance_mut(written) };
-
-            // zlib writes nothing for a sync flush right after another, since the
-            // stream already ends on one. Write the empty stored block it would have,
-            // minus the suffix, which the stream, byte-aligned by the last flush, can
-            // take as is.
-            if written == 0 && status == Status::BufError {
-                output.put_u8(0x0);
-                break;
-            }
-
-            // FlushCompress::Sync writes the end of the stream, indicating the stream is finished
-            if output.ends_with(&[0x0, 0x0, 0xff, 0xff]) {
-                output.truncate(output.len() - 4);
+            if !self.fills_output(FlushCompress::Sync)? {
                 break;
             }
         }
 
+        // RFC 7692, Section 7.2.1: the marker that ends the message is not sent.
+        let output = &mut self.output;
+        if !output.ends_with(&FLUSH_MARKER) {
+            return Err(invalid_input("deflate flush ended without its marker"));
+        }
+        output.truncate(output.len() - FLUSH_MARKER.len());
+
         Ok(take_output(output, self.retained_output))
     }
+
+    /// Runs the compressor without input. Returns whether it filled the space it was
+    /// given, in which case it may hold more output.
+    fn fills_output(&mut self, flush: FlushCompress) -> io::Result<bool> {
+        let dst = chunk(&mut self.output);
+        let available = dst.len();
+        let before_out = self.compress.total_out();
+
+        self.compress
+            .compress(&[], dst, flush)
+            .map_err(|err| invalid_input(format!("Compression error: {err}")))?;
+
+        let written = (self.compress.total_out() - before_out) as usize;
+        // SAFETY: The compressor initialized `written` bytes in the spare capacity.
+        unsafe { self.output.advance_mut(written) };
+        Ok(written == available)
+    }
 }
+
+/// The end of the empty stored block that a sync flush writes.
+const FLUSH_MARKER: [u8; 4] = [0x0, 0x0, 0xff, 0xff];
 
 fn invalid_input(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -1657,6 +1669,67 @@ mod tests {
             let wire = deflate.compress(message, true).unwrap();
             let plain = inflate.decompress(&wire, true, 1024).unwrap();
             assert_eq!(plain.as_ref(), message);
+        }
+    }
+
+    #[test]
+    fn payload_with_the_flush_marker_round_trips_between_messages() {
+        // Stored blocks carry the payload as is, so output that fills the buffer can
+        // end with the marker while the compressor still holds data. The prefix lets
+        // the marker meet the end of the buffer at each alignment.
+        for no_context_takeover in [false, true] {
+            let config = HalfConfig {
+                no_context_takeover,
+                window_bits: None,
+            };
+            for prefix_len in 0..4 {
+                let mut compressor = Compressor::new(Compression::none(), config);
+                let mut decompressor = Decompressor::new(config);
+                let mut message = vec![1; prefix_len];
+                message.extend([0x0, 0x0, 0xff, 0xff].repeat(2 * 1024));
+
+                for payload in [&message[..], b"next", b"", b"last"] {
+                    let wire = compressor.compress(payload, true).unwrap();
+                    let plain = decompressor.decompress(&wire, true, 128 * 1024).unwrap();
+                    assert!(
+                        plain == payload,
+                        "no_context_takeover {no_context_takeover}, prefix {prefix_len}: \
+                         sent {} bytes, received {}",
+                        payload.len(),
+                        plain.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flush_completes_when_output_ends_near_the_buffer_size() {
+        // Each length leaves a different amount of room for the end of the flush.
+        let mut rng = Rng(7);
+        let data = rng.bytes(4200);
+        for level in [
+            Compression::none(),
+            Compression::fast(),
+            Compression::default(),
+        ] {
+            for no_context_takeover in [false, true] {
+                let config = HalfConfig {
+                    no_context_takeover,
+                    window_bits: None,
+                };
+                let mut compressor = Compressor::new(level, config);
+                let mut decompressor = Decompressor::new(config);
+                for len in (1000..1040).chain(2030..2060).chain(4070..4110) {
+                    // A fragment without a flush can leave output in the compressor.
+                    round_trip_fragments(
+                        &mut compressor,
+                        &mut decompressor,
+                        &[&data[..len], b"tail"],
+                    );
+                    round_trip_fragments(&mut compressor, &mut decompressor, &[&data[..len]]);
+                }
+            }
         }
     }
 }
