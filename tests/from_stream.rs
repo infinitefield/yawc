@@ -212,13 +212,14 @@ async fn reads_a_frame_written_by_hand() {
 async fn accepts_bad_gateway_close_code() {
     let (mut client, mut server) = pair(Options::default());
     server
-        .send(Frame::close(CloseCode::from(1014), "Bad Gateway"))
+        .send(Frame::close(CloseCode::BadGateway, "Bad Gateway"))
         .await
         .unwrap();
 
     let close = client.next_frame().await.unwrap();
     assert_eq!(close.opcode(), OpCode::Close);
-    assert_eq!(close.close_code().map(u16::from), Some(1014));
+    assert_eq!(close.close_code(), Some(CloseCode::BadGateway));
+    assert_eq!(&close.payload()[..2], 1014u16.to_be_bytes());
 }
 
 #[tokio::test]
