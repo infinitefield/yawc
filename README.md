@@ -100,7 +100,7 @@ caller-supplied TLS streams do not require yawc's `tls` feature.
 Browser WebSocket support requires the `wasm` feature:
 
 ```toml
-yawc = { version = "0.5", default-features = false, features = ["wasm"] }
+yawc = { version = "0.6", default-features = false, features = ["wasm"] }
 ```
 
 Without `wasm`, WebAssembly builds expose the frame and close-code types without
@@ -111,7 +111,7 @@ JavaScript dependencies. Random-mask helpers also require `wasm` on WebAssembly.
 By default each connection keeps its own read and write buffer. With the `buffer-pool` feature, connections on a thread share them: a connection returns its buffers once drained and borrows one when it next has data.
 
 ```toml
-yawc = { version = "0.5", features = ["buffer-pool"] }
+yawc = { version = "0.6", features = ["buffer-pool"] }
 ```
 
 Enable it for servers with hundreds of connections or more, above all with large read buffers. It saves memory. With pipelined messages it also saves CPU, because the shared buffers stay in the processor's cache. With a few connections it brings little or no speedup. See the [benchmarks](#many-connections).
