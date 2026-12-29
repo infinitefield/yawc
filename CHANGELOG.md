@@ -84,6 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An endpoint that has sent a Close frame no longer sends a second one when the
   peer's Close arrives. RFC 6455, Section 5.5.1 has only an endpoint that did
   not send a Close frame answer one.
+- A Close frame with code 1014 (Bad Gateway) is accepted. It used to fail with
+  `InvalidCloseCode`.
 
 ## [0.5.0] - 2026-10-22
 
