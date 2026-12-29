@@ -103,6 +103,7 @@ impl From<u16> for CloseCode {
             1011 => Error,
             1012 => Restart,
             1013 => Again,
+            1014 => Iana(code), // Bad Gateway
             1015 => Tls,
             1016..=2999 => Reserved(code),
             3000..=3999 => Iana(code),

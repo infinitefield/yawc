@@ -209,6 +209,19 @@ async fn reads_a_frame_written_by_hand() {
 }
 
 #[tokio::test]
+async fn accepts_bad_gateway_close_code() {
+    let (mut client, mut server) = pair(Options::default());
+    server
+        .send(Frame::close(CloseCode::from(1014), "Bad Gateway"))
+        .await
+        .unwrap();
+
+    let close = client.next_frame().await.unwrap();
+    assert_eq!(close.opcode(), OpCode::Close);
+    assert_eq!(close.close_code().map(u16::from), Some(1014));
+}
+
+#[tokio::test]
 async fn invalid_close_frames_receive_one_error_reply() {
     struct InvalidClose {
         payload: &'static [u8],
