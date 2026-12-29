@@ -40,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Invalid request headers and missing hosts now return errors. An explicit
   Host header still works with a hostless URL on an existing stream.
+- `WebSocket::connect` reaches `wss://` URLs with an IPv6 address, such as
+  `wss://[::1]/`. It used to fail with "invalid dnsname".
 - Builder setters after the first poll are ignored. Changing the HTTP version
   after that poll returns an error when awaited.
 - The default read buffer limit saturates for large payload limits.

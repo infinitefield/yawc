@@ -504,13 +504,13 @@ async fn connect_stream(opts: &WsBuilderOpts, alpn: &[&[u8]]) -> Result<MaybeTls
 
     #[cfg(feature = "tls")]
     if let Some(connector) = connector {
-        let host = opts
-            .url
-            .host()
-            .ok_or(url::ParseError::EmptyHost)?
-            .to_string();
-        let domain = ServerName::try_from(host)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid dnsname"))?;
+        let domain = match opts.url.host().ok_or(url::ParseError::EmptyHost)? {
+            Host::Domain(domain) => ServerName::try_from(domain.to_owned())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid dnsname"))?,
+            // Displaying an IPv6 host adds brackets, which `ServerName` does not parse.
+            Host::Ipv4(ip) => IpAddr::from(ip).into(),
+            Host::Ipv6(ip) => IpAddr::from(ip).into(),
+        };
 
         return Ok(MaybeTlsStream::Tls(
             connector.connect(domain, tcp_stream).await?,
