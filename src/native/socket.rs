@@ -785,6 +785,13 @@ mod tests {
             (&b"\x80\x81\x00\x00\x00\x00a"[..], CloseCode::Protocol),
             // A text message that is not UTF-8.
             (&b"\x81\x81\x00\x00\x00\x00\xff"[..], CloseCode::Invalid),
+            // A frame with a reserved bit set.
+            (&b"\xa1\x81\x00\x00\x00\x00a"[..], CloseCode::Protocol),
+            // A frame larger than the limit.
+            (
+                &b"\x81\xff\x00\x00\x00\x00\x7f\xff\xff\xff\x00\x00\x00\x00"[..],
+                CloseCode::Size,
+            ),
         ] {
             let options = Options::default().with_utf8();
             let negotiation = |role| Negotiation::new(None, &options, role).expect("negotiation");

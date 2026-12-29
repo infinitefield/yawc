@@ -66,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new message before the previous one ends, an expired fragment timeout, or text
   that is not UTF-8 with `with_utf8`. It used to return the error and send
   nothing, unlike errors in a single frame, which already close with a code.
+- A read that fails on a single frame, such as one that is too large or has a
+  reserved bit set, tries to write the Close frame before it returns the error.
+  The Close used to stay queued until the next read, so a caller that dropped
+  the connection on the error never sent it.
 - With the `zlib` backend and context takeover, sending an empty message right
   after another message no longer hangs.
 - A server negotiates permessage-deflate with a client that offers it several

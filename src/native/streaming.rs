@@ -434,7 +434,12 @@ where
             Poll::Pending | Poll::Ready(Err(WebSocketError::ConnectionClosed)) => {
                 ready!(self.poll_flush_obligated(ContextKind::Read, cx))?;
             }
-            Poll::Ready(Err(err)) => self.fail(err),
+            Poll::Ready(Err(err)) => {
+                self.fail(err);
+                // The caller may drop the connection after the error, so try to send the
+                // Close frame now. The error does not wait for a peer that reads nothing.
+                let _ = self.poll_flush_obligated(ContextKind::Read, cx);
+            }
             Poll::Ready(Ok(_)) => {}
         }
         res
@@ -829,6 +834,34 @@ mod tests {
             stream.next_frame().await.unwrap().payload().as_ref(),
             b"abc"
         );
+    }
+
+    #[tokio::test]
+    async fn read_error_sends_close_without_waiting_for_the_peer() {
+        // A text frame with a reserved bit set.
+        const INVALID: &[u8] = b"\xa1\x01a";
+
+        let (mut stream, mut peer) = streaming(
+            Role::Client,
+            &Options::default(),
+            Bytes::from_static(INVALID),
+            1024,
+        );
+        assert!(stream.next_frame().await.is_err());
+        drop(stream);
+        let mut sent = Vec::new();
+        peer.read_to_end(&mut sent).await.unwrap();
+        assert_eq!(sent.first(), Some(&0x88));
+
+        // The Close frame does not fit the pipe and the peer does not read.
+        let (mut stream, _peer) = streaming(
+            Role::Client,
+            &Options::default(),
+            Bytes::from_static(INVALID),
+            4,
+        );
+        let res = stream.next_frame().now_or_never();
+        assert!(matches!(res, Some(Err(_))));
     }
 
     #[tokio::test]
