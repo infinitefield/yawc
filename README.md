@@ -85,6 +85,7 @@ Optional Cargo features:
 | `reqwest` | reqwest HTTP client integration |
 | `http2` | WebSocket extended CONNECT over HTTP/2 |
 | `wasm` | Browser WebSocket support on WebAssembly targets |
+| `buffer-pool` | Shared socket buffers for servers with many connections |
 | `simd` | SIMD UTF-8 validation |
 | `zlib` | Compression window-bit controls |
 | `tls` | TLS client support with a caller-supplied connector |
@@ -104,6 +105,21 @@ yawc = { version = "0.5", default-features = false, features = ["wasm"] }
 
 Without `wasm`, WebAssembly builds expose the frame and close-code types without
 JavaScript dependencies. Random-mask helpers also require `wasm` on WebAssembly.
+
+### Buffer pool
+
+By default each connection keeps its own read and write buffer. With the `buffer-pool` feature, connections on a thread share them: a connection returns its buffers once drained and borrows one when it next has data.
+
+```toml
+yawc = { version = "0.5", features = ["buffer-pool"] }
+```
+
+Enable it for servers with hundreds of connections or more, above all with large read buffers. It saves memory, and it saves CPU because the shared buffers stay in the processor's cache. With a few connections it brings no speedup, and it adds a little work per message.
+
+- Each thread keeps at most 8 free buffers until it exits: usually 64 KiB in total with default options, and about 2 MiB at most.
+- Received payloads never change while you hold them. A buffer that a payload still needs is not reused.
+- Connections with a `with_retained_buffer_limit` above 0, or with a read or write buffer capacity above 256 KiB, keep their own buffers.
+- Cargo features are shared across a build, so enabling it in one crate enables it for every crate that uses the same yawc version.
 
 ## Examples and guides
 

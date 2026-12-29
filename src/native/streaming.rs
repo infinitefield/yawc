@@ -266,8 +266,8 @@ pub struct Streaming<S> {
     write_buffer_retained: usize,
     // the write buffer grew past its usual size and is replaced once flushed
     write_buffer_grown: bool,
-    // drained buffers go back to the thread's pool instead of staying here
-    pools_buffers: bool,
+    // the options let drained buffers go back to the thread's pool
+    fits_buffer_pool: bool,
     // size of the write buffers borrowed from the pool
     pooled_write_capacity: usize,
 }
@@ -314,7 +314,7 @@ where
         });
         // `Options::retained_buffer_limit` asks for grown buffers to stay with the
         // connection.
-        let pools_buffers = read_buffer_retained == 0
+        let fits_buffer_pool = read_buffer_retained == 0
             && read_buffer_capacity.max(pooled_write_capacity) <= buffer_pool::MAX_CAPACITY;
 
         Self {
@@ -342,7 +342,7 @@ where
                 .map_or(0, |limit| limit.saturating_add(MAX_HEAD_SIZE)),
             write_buffer_capacity,
             write_buffer_grown: false,
-            pools_buffers,
+            fits_buffer_pool,
             pooled_write_capacity,
         }
     }
@@ -447,7 +447,7 @@ where
             self.read_buffer_grown = true;
         }
         if self.read_buffer_grown {
-            let pooled = self.pools_buffers;
+            let pooled = self.pools_buffers();
             let buffer = self.stream.read_buffer_mut();
             if pooled && buffer.is_empty() {
                 // The next read borrows a buffer of the usual size.
@@ -466,7 +466,7 @@ where
             return;
         }
         let grown = std::mem::take(&mut self.write_buffer_grown);
-        if !self.pools_buffers {
+        if !self.pools_buffers() {
             if grown {
                 set_capacity(self.stream.write_buffer_mut(), self.write_buffer_capacity);
             }
@@ -484,8 +484,14 @@ where
         }
     }
 
+    /// Whether drained buffers go back to the thread's pool instead of staying here.
+    #[inline]
+    fn pools_buffers(&self) -> bool {
+        cfg!(feature = "buffer-pool") && self.fits_buffer_pool
+    }
+
     fn borrow_read_buffer(&mut self) {
-        if self.pools_buffers {
+        if self.pools_buffers() {
             let capacity = self.read_buffer_capacity;
             let buffer = self.stream.read_buffer_mut();
             if buffer.capacity() == 0 {
@@ -498,14 +504,14 @@ where
     }
 
     fn give_back_read_buffer(&mut self) {
-        if self.pools_buffers {
+        if self.pools_buffers() {
             let capacity = self.read_buffer_capacity;
             buffer_pool::give_back(self.stream.read_buffer_mut(), capacity);
         }
     }
 
     fn borrow_write_buffer(&mut self) {
-        if self.pools_buffers {
+        if self.pools_buffers() {
             let capacity = self.pooled_write_capacity;
             let buffer = self.stream.write_buffer_mut();
             if buffer.capacity() == 0 {

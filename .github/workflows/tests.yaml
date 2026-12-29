@@ -30,6 +30,8 @@ jobs:
         run: cargo test --verbose
       - name: Test zlib
         run: cargo test --verbose --features zlib
+      - name: Test buffer pool
+        run: cargo test --verbose --features buffer-pool,zlib
       - name: Test axum
         # Without http2, so the axum extractor is covered in the same shape the autobahn
         # suite builds it: extended CONNECT compiled out.

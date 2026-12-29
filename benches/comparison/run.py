@@ -38,6 +38,7 @@ CASES = [
     (1000, 20, 1, "binary"),
     (1000, 1024, 1, "binary"),
     (1000, 1024, 16, "binary"),
+    (5000, 1024, 16, "binary"),
 ]
 
 
@@ -58,6 +59,11 @@ def stop(process):
 def cpu_time(pid):
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def peak_memory_kib(pid):
+    status = Path(f"/proc/{pid}/status").read_text()
+    return int(next(line for line in status.splitlines() if line.startswith("VmHWM")).split()[1])
 
 
 def last_level_cache(cpu_path):
@@ -107,6 +113,7 @@ def measurement(args, name, case, commands):
         wall = time.monotonic() - start
         if server.poll() is not None:
             raise RuntimeError(f"{name}: server exited during measurement")
+        memory = peak_memory_kib(server.pid)
         return {
             "library": name, "connections": connections, "bytes": size,
             "window": window, "kind": kind,
@@ -114,6 +121,7 @@ def measurement(args, name, case, commands):
             "server_cpus": server_cpus,
             "messages_per_second": sum(r["messages_per_second"] for r in results),
             "server_cpu_fraction_including_warmup": cpu / wall,
+            "server_peak_memory_kib": memory,
             "workers": results,
         }
     finally:
@@ -218,7 +226,10 @@ def main():
         for name in args.libraries:
             values = [r["messages_per_second"] for r in report["measurements"]
                       if r["library"] == name and (r["connections"], r["bytes"], r["window"], r["kind"]) == case]
-            print(f"{name} {case}: median {statistics.median(values):.0f} msg/s, range {min(values):.0f}..{max(values):.0f}")
+            memory = statistics.median(r["server_peak_memory_kib"] for r in report["measurements"]
+                                       if r["library"] == name and (r["connections"], r["bytes"], r["window"], r["kind"]) == case)
+            print(f"{name} {case}: median {statistics.median(values):.0f} msg/s, range {min(values):.0f}..{max(values):.0f}, "
+                  f"peak memory {memory / 1024:.0f} MiB")
 
 
 if __name__ == "__main__":

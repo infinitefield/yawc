@@ -79,6 +79,11 @@ description = "Run the test suite with the zlib feature (nextest if available)"
 env = { "YAWC_TEST_FEATURES" = "--features zlib", "YAWC_TEST_DOC" = "0" }
 run_task = "test-runner"
 
+[tasks.test-buffer-pool]
+description = "Run the test suite with connections sharing buffers (nextest if available)"
+env = { "YAWC_TEST_FEATURES" = "--features buffer-pool,zlib", "YAWC_TEST_DOC" = "0" }
+run_task = "test-runner"
+
 # Shared runner: prefer `cargo nextest run` when installed, otherwise fall back
 # to `cargo test`. nextest does not run doc tests, so when doc tests are wanted
 # (YAWC_TEST_DOC=1) they run separately via `cargo test --doc`. The fallback
@@ -173,6 +178,7 @@ dependencies = [
     "build",
     "test",
     "test-zlib",
+    "test-buffer-pool",
     "test-axum",
     "test-http2",
     "test-smol",

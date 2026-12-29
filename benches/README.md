@@ -29,6 +29,7 @@ fragmented responses. Text cases enable UTF-8 validation. Handshakes and warmup
 are excluded from throughput timing.
 Cases cover 20 B to 64 KiB, 1 to 128 connections, binary and text, and windows
 of 1 or 16 messages. A window of 16 sends a batch before reading its echoes.
+Cases 16 to 19 use 1,000 and 5,000 connections.
 Cases 8 to 10 send each binary message as two separately masked fragments.
 Cases 11 and 12 pipeline 20 B and 125 B messages across 16 connections.
 Cases 13 to 15 ingest telemetry batches instead of echoing them.
@@ -61,6 +62,27 @@ python3 benches/comparison/run.py --unix \
   --warmup 0.5 --seconds 2 --repeats 5 \
   --output target/comparison/tuned-and-telemetry.json
 ```
+
+For the many-connection table, build yawc with and without its `buffer-pool`
+feature. `yawc-buffered-128k-before` is then the server without it:
+
+```sh
+python3 benches/comparison/build.py --rust-only
+mkdir -p target/comparison/default
+cp benches/comparison/target/release/server target/comparison/default/server
+python3 benches/comparison/build.py --rust-only --buffer-pool
+python3 benches/comparison/run.py --unix \
+  --baseline-server target/comparison/default/server \
+  --libraries yawc-buffered-128k-before yawc-buffered-128k \
+    tokio-tungstenite fastwebsockets uWebSockets \
+  --case-index 2 17 --client-cpus 4 6 8 10 \
+  --warmup 0.5 --seconds 1 --repeats 9 \
+  --output target/comparison/many-connections-window-1.json
+```
+
+Repeat with `--case-index 5 18 19` and `tokio-tungstenite-batched` in place of
+`tokio-tungstenite` for window 16. Peak memory is the server's highest resident
+memory, handshakes included.
 
 For batching comparisons, select `yawc-batched`, `yawc-buffered`, or
 `tokio-tungstenite-batched` with `--libraries`. These adapters use `feed()` for

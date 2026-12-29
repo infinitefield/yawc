@@ -6,6 +6,9 @@ publish = false
 
 [workspace]
 
+[features]
+buffer-pool = ["yawc/buffer-pool"]
+
 [dependencies]
 anyhow = "1"
 bytes = "1"

@@ -48,6 +48,8 @@ wasm = [
     "dep:getrandom",
     "dep:rand",
 ]
+# Connections on a thread share their socket buffers
+buffer-pool = []
 # WebSockets over HTTP/2 (RFC 8441)
 http2 = ["hyper/http2", "dep:h2"]
 

@@ -24,15 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deflate output and write buffers keep their allocation for messages up to
   `size`, so large messages handled one at a time stop allocating. Default
   `None` keeps the previous behavior.
+- **`buffer-pool` feature**, off by default: connections on a thread share their
+  socket buffers. Each returns its read and write buffer once drained, and
+  borrows one when it next has data. Idle connections use less memory, and
+  servers with many busy connections use less CPU. A thread keeps at most 8 free
+  buffers. Connections with a `with_retained_buffer_limit` above 0, or with a
+  read or write buffer capacity above 256 KiB, keep their own.
 
 ### Changed
 
-- Connections on a thread share their socket buffers: each returns its read and
-  write buffer once drained, and borrows one when it next has data. Idle
-  connections use less memory, and servers with many busy connections use less
-  CPU. Each thread keeps at most 8 free buffers. Connections with a
-  `with_retained_buffer_limit` above 0, or with a read or write buffer capacity
-  above 256 KiB, keep their own buffers, as before.
 - `Cargo.lock` is committed, so CI and contributors build with the dependency
   versions the tests last passed with. Downstream crates are not affected.
 

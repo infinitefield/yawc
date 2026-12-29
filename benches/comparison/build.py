@@ -36,9 +36,11 @@ def dependency(repo, revision):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rust-only", action="store_true")
+    parser.add_argument("--buffer-pool", action="store_true", help="build yawc with its buffer-pool feature")
     args = parser.parse_args()
     BUILD.mkdir(parents=True, exist_ok=True)
-    run(["cargo", "build", "--release", "--locked", "--manifest-path", str(HERE / "Cargo.toml")])
+    features = ["--features", "buffer-pool"] if args.buffer_pool else []
+    run(["cargo", "build", "--release", "--locked", "--manifest-path", str(HERE / "Cargo.toml"), *features])
     if not args.rust_only:
         uws = dependency("uWebSockets", UWS)
         sockets = dependency("uSockets", USOCKETS)
@@ -53,6 +55,7 @@ def main():
         "uSockets": USOCKETS,
         "rust_lock_sha256": hashlib.sha256((HERE / "Cargo.lock").read_bytes()).hexdigest(),
         "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
+        "yawc_buffer_pool": args.buffer_pool,
         "custom_rust_flags": bool(os.environ.get("RUSTFLAGS")),
         "cpp_flags": "-O3 -DNDEBUG -std=c++20 -pthread; uSockets WITH_LTO=0",
     }
