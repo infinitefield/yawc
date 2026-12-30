@@ -36,6 +36,65 @@ Cases 13 to 15 ingest telemetry batches instead of echoing them.
 The unbatched Rust adapters and Beast complete a write per response. uWebSockets
 batches writes while handling incoming data, which benefits its pipelined case.
 
+### Results
+
+Window 1 sends one request per connection before waiting for its reply. Window 16 sends 16 requests before reading their replies. The yawc server batches up to 32 immediately ready messages, then flushes; it adds no timer delay.
+
+Measurements on 2026-10-02 used Unix sockets and four client workers. Values are median messages per second from five randomized repetitions, with 0.5 seconds of warmup and 2 seconds of measurement per sample. All responses were checked. Higher is better. Beast used all 32 available logical CPUs, including client CPUs; other servers used one thread on a separate physical core.
+
+Beast's results and yawc/uWebSockets telemetry were refreshed after the acknowledgement buffer change. Other entries retain the original matched run's measurements.
+
+yawc used a 128 KiB read buffer, a 64 KiB write backpressure threshold, and batches of up to 32 ready messages. Telemetry acknowledgements reuse a per-connection buffer. tokio-tungstenite used its default adapter for window 1 and its batched adapter for window 16. fastwebsockets and Beast completed a write per response; uWebSockets batched writes internally. The tuned buffers increase memory use per connection.
+
+#### Echo
+
+| Binary workload | yawc tuned | tokio-tungstenite | fastwebsockets | uWebSockets | Boost.Beast |
+|---|---:|---:|---:|---:|---:|
+| 20 B, 64 connections, window 1 | 299,871 | 218,543 | 319,369 | 373,675 | 363,812 |
+| 1 KiB, 16 connections, window 1 | 269,074 | 205,838 | 282,914 | 323,312 | 210,303 |
+| 1 KiB, 16 connections, window 16 | 1,838,982 | 1,466,336 | 566,137 | 2,292,540 | 213,781 |
+| 1 KiB in two fragments, 16 connections, window 16 | 1,527,572 | 1,182,136 | 506,162 | 2,200,804 | 170,840 |
+
+#### Many connections
+
+These runs compare yawc with and without its `buffer-pool` feature. They were measured on 2026-12-29 on a shared machine with the settings above, except for nine repetitions of 1 second each. Values are medians. Beast was not included, and the results are not comparable with the tables above.
+
+Messages per second, higher is better:
+
+| 1 KiB binary echo | yawc tuned | yawc tuned, `buffer-pool` | tokio-tungstenite | fastwebsockets | uWebSockets |
+|---|---:|---:|---:|---:|---:|
+| 16 connections, window 1 | 235,500 | 246,985 | 187,624 | 251,852 | 308,094 |
+| 1,000 connections, window 1 | 246,090 | 235,616 | 119,242 | 271,558 | 312,812 |
+| 16 connections, window 16 | 1,597,445 | 1,774,883 | 1,385,668 | 502,919 | 1,966,252 |
+| 1,000 connections, window 16 | 1,225,461 | 1,839,658 | 933,695 | 410,504 | 1,997,549 |
+| 5,000 connections, window 16 | 744,210 | 1,360,270 | 796,095 | 466,977 | 1,476,615 |
+
+Peak server memory in MiB, handshakes included, lower is better:
+
+| 1 KiB binary echo | yawc tuned | yawc tuned, `buffer-pool` | tokio-tungstenite | fastwebsockets | uWebSockets |
+|---|---:|---:|---:|---:|---:|
+| 16 connections, window 1 | 6 | 4 | 6 | 4 | 4 |
+| 1,000 connections, window 1 | 143 | 12 | 135 | 14 | 4 |
+| 16 connections, window 16 | 6 | 4 | 6 | 4 | 4 |
+| 1,000 connections, window 16 | 173 | 15 | 150 | 26 | 4 |
+| 5,000 connections, window 16 | 849 | 59 | 737 | 114 | 5 |
+
+With pipelined messages the pool raises yawc's throughput by 50% at 1,000 connections and 83% at 5,000. With one message at a time throughput stays about the same, and memory still drops. Repeated samples of one case differed by up to a factor of three, so treat small differences as noise.
+
+#### Telemetry
+
+Each binary request carries a sequence number and a batch of 32-bit readings. The server sums the readings, updates a per-connection total, and returns a 24-byte acknowledgement containing the sequence, total, and message count. The client validates every acknowledgement.
+
+20 B holds an 8-byte sequence and three readings, exposing per-message overhead. The 1 KiB cases carry 254 readings per request. Reusing yawc's acknowledgement buffer raised the 20 B result from 2.60M to 2.87M messages/s in a matched before/after run.
+
+| Binary workload | yawc tuned | tokio-tungstenite | fastwebsockets | uWebSockets | Boost.Beast |
+|---|---:|---:|---:|---:|---:|
+| 1 KiB, 16 connections, window 1 | 273,549 | 207,178 | 289,386 | 313,726 | 220,171 |
+| 1 KiB, 16 connections, window 16 | 2,087,904 | 1,636,646 | 607,637 | 2,096,959 | 217,654 |
+| 20 B, 16 connections, window 16 | 2,865,171 | 2,026,108 | 719,589 | 4,479,250 | 297,344 |
+
+The allocation benchmark reported zero allocations and reallocations after warmup in all 20 cases: codec, echo, and fragmented echo from 20 B to 64 KiB, plus telemetry at 20 B and 1 KiB with windows 1 and 16. These local plaintext results exclude TLS, compression, and application dependencies; hardware and background load affect them.
+
 ### Telemetry ingestion
 
 The telemetry cases model a stateful binary request-response service. A message
@@ -51,7 +110,7 @@ This adds parsing, state updates, and
 response construction without depending on a database or external service.
 Use `--case-index 13 --repeats 1 --seconds 1` for a quick validation run.
 
-Run the workloads in the README tables with this command. Select other CPU IDs if these are not
+Run the workloads in the echo and telemetry tables with this command. Select other CPU IDs if these are not
 distinct physical cores on your machine:
 
 ```sh
@@ -101,7 +160,7 @@ Beast defaults to all available logical CPUs, including those used by the client
 Each connection uses a strand to serialize its handlers. Override the allocation
 with `--beast-threads` and `--beast-cpus`; the report records both.
 
-Refresh Beast's README entries with:
+Refresh Beast's entries with:
 
 ```sh
 python3 benches/comparison/run.py --unix --libraries Boost.Beast \

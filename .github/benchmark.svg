@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 300" width="860" height="300" role="img" aria-labelledby="t d" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
+<title id="t">Echo throughput and memory with 1,000 connections</title>
+<desc id="d">yawc, buffer pool: 1.84 million messages per second, 15 MiB; yawc: 1.23 million messages per second, 173 MiB; tokio-tungstenite: 0.93 million messages per second, 150 MiB; fastwebsockets: 0.41 million messages per second, 26 MiB; uWebSockets (C++): 2.00 million messages per second, 4 MiB</desc>
+<rect width="860" height="300" rx="8" fill="#ffffff"/>
+<text x="24" y="34" font-size="16" fill="#191919" font-weight="600" text-anchor="start">1,000 connections echoing 1 KiB messages, one server thread</text>
+<text x="24" y="55" font-size="13" fill="#666666" font-weight="400" text-anchor="start">16 messages in flight per connection. Unix sockets, no TLS or compression.</text>
+<text x="180" y="88" font-size="12" fill="#666666" font-weight="400" text-anchor="start">Million messages per second, higher is better</text>
+<path d="M180 104h272.0q4.0 0 4.0 4.0v12.0q0 4.0 -4.0 4.0h-272.0z" fill="#257de0"/>
+<text x="463.0" y="119" font-size="13" fill="#191919" font-weight="600" text-anchor="start">1.84</text>
+<path d="M180 139h180.5q4.0 0 4.0 4.0v12.0q0 4.0 -4.0 4.0h-180.5z" fill="#257de0"/>
+<text x="371.5" y="154" font-size="13" fill="#191919" font-weight="600" text-anchor="start">1.23</text>
+<path d="M180 174h135.5q4.0 0 4.0 4.0v12.0q0 4.0 -4.0 4.0h-135.5z" fill="#a8a8a8"/>
+<text x="326.5" y="189" font-size="13" fill="#191919" font-weight="400" text-anchor="start">0.93</text>
+<path d="M180 209h57.5q4.0 0 4.0 4.0v12.0q0 4.0 -4.0 4.0h-57.5z" fill="#a8a8a8"/>
+<text x="248.5" y="224" font-size="13" fill="#191919" font-weight="400" text-anchor="start">0.41</text>
+<path d="M180 244h296.0q4.0 0 4.0 4.0v12.0q0 4.0 -4.0 4.0h-296.0z" fill="#a8a8a8"/>
+<text x="487.0" y="259" font-size="13" fill="#191919" font-weight="400" text-anchor="start">2.00</text>
+<path d="M180 98V274" stroke="#c2c2c2"/>
+<text x="560" y="88" font-size="12" fill="#666666" font-weight="400" text-anchor="start">Peak server memory in MiB, lower is better</text>
+<path d="M560 104h14.3q4.0 0 4.0 4.0v12.0q0 4.0 -4.0 4.0h-14.3z" fill="#257de0"/>
+<text x="585.3" y="119" font-size="13" fill="#191919" font-weight="600" text-anchor="start">15</text>
+<path d="M560 139h207.4q4.0 0 4.0 4.0v12.0q0 4.0 -4.0 4.0h-207.4z" fill="#257de0"/>
+<text x="778.4" y="154" font-size="13" fill="#191919" font-weight="600" text-anchor="start">173</text>
+<path d="M560 174h179.3q4.0 0 4.0 4.0v12.0q0 4.0 -4.0 4.0h-179.3z" fill="#a8a8a8"/>
+<text x="750.3" y="189" font-size="13" fill="#191919" font-weight="400" text-anchor="start">150</text>
+<path d="M560 209h27.8q4.0 0 4.0 4.0v12.0q0 4.0 -4.0 4.0h-27.8z" fill="#a8a8a8"/>
+<text x="598.8" y="224" font-size="13" fill="#191919" font-weight="400" text-anchor="start">26</text>
+<path d="M560 244h2.4q2.4 0 2.4 2.4v15.1q0 2.4 -2.4 2.4h-2.4z" fill="#a8a8a8"/>
+<text x="571.9" y="259" font-size="13" fill="#191919" font-weight="400" text-anchor="start">4</text>
+<path d="M560 98V274" stroke="#c2c2c2"/>
+<text x="170" y="119" font-size="13" fill="#191919" font-weight="600" text-anchor="end">yawc, buffer pool</text>
+<text x="170" y="154" font-size="13" fill="#191919" font-weight="600" text-anchor="end">yawc</text>
+<text x="170" y="189" font-size="13" fill="#191919" font-weight="400" text-anchor="end">tokio-tungstenite</text>
+<text x="170" y="224" font-size="13" fill="#191919" font-weight="400" text-anchor="end">fastwebsockets</text>
+<text x="170" y="259" font-size="13" fill="#191919" font-weight="400" text-anchor="end">uWebSockets (C++)</text>
+</svg>
