@@ -129,6 +129,10 @@
 //! what advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL`. See the `http2_server` example.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(
+    all(docsrs, not(target_arch = "wasm32")),
+    doc(auto_cfg(hide(target_arch, values("wasm32"))))
+)]
 
 #[doc(hidden)]
 #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
